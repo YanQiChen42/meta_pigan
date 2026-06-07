@@ -106,12 +106,12 @@ class PenetrationDataset(Dataset):
         self.labels = torch.FloatTensor(labels) if not isinstance(labels, torch.Tensor) else labels
         if self.labels.dim() == 1:
             self.labels = self.labels.unsqueeze(1)
-
-    def __len__(self):
+        self.material_idxs = torch.LongTensor(material_idxs)
+    def __len__(self):  # 返回数据集样本数量
         return len(self.features)
 
     def __getitem__(self, idx):
-        return self.features[idx], self.labels[idx]
+        return self.features[idx], self.labels[idx], self.material_idxs[idx]
 
 
 def load_and_normalize_data():
