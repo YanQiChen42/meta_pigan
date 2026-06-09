@@ -1,89 +1,75 @@
 import numpy as np
 import pandas as pd
-from .physics_models import carve_model, shijie_model, xie_zhangjian_model
+import os
+from physics_models import carve_model, shijie_model, xie_zhangjian_model
 
-
-def generate_dataset(num_samples=1000, models=('carve', 'shijie', 'xie'), seed=0):
-    """Generate a dataset of input features X, meta index (material id), and labels Y (residual velocity).
-
-    Feature order X columns (8):
-      0: fragment diameter (m)
-      1: plate thickness (m)
-      2: initial velocity Vi (m/s)
-      3: plate density rho_t (kg/m^3)
-      4: plate yield (Pa)
-      5: fragment density rho_p (kg/m^3)
-      6: fragment yield (Pa) [may be unused by some models]
-      7: impact angle (deg)
-
-    Meta: material_id (int)
-    Label: residual velocity Vr (m/s)
+def generate_dataset(num_samples_per_task=800, seed=42):
+    """
+    生成针对特定材料组合的物理数据集。
+    
+    任务分配：
+    - ID 0: 93W 钨合金球 -> 铝板 (Carve 模型)
+    - ID 1: 不锈钢球 -> 铝板 (Carve 模型)  <-- 新增
+    - ID 2: 93W 钨合金球 -> 高碳钢 (师姐模型)
+    - ID 3: 93W 钨合金球 -> Q235 钢板 (谢张检模型)
     """
     rng = np.random.default_rng(seed)
+    
+    # 通用几何与工况采样范围
+    d_range = (0.005, 0.015)      # 5mm - 15mm
+    h_range = (0.002, 0.015)      # 2mm - 15mm
+    Vi_range = (200.0, 1600.0)    # 200 - 1600 m/s
+    theta_range = (0.0, 45.0)     # 0 - 45 度
 
-    # sampling ranges (adjustable)
-    d_low, d_high = 0.005, 0.02      # m
-    h_low, h_high = 0.002, 0.02      # m
-    Vi_low, Vi_high = 100.0, 1500.0  # m/s
-    rho_t_low, rho_t_high = 7700.0, 7900.0
-    Y_t_low, Y_t_high = 200e6, 1600e6
-    rho_p_low, rho_p_high = 15000.0, 18000.0
-    Y_p_low, Y_p_high = 600e6, 1200e6
-    theta_low, theta_high = 0.0, 45.0
+    data_rows = []
 
-    rows = []
-    meta = []
-    labels = []
+    # --- 任务 0: 93W 钨合金球 -> 铝板 (Carve 模型) ---
+    rho_p_93w, Y_p_93w = 17700.0, 1100e6
+    rho_t_al, Y_t_al = 2700.0, 200e6
+    for _ in range(num_samples_per_task):
+        d, h, Vi, theta = rng.uniform(*d_range), rng.uniform(*h_range), rng.uniform(*Vi_range), rng.uniform(*theta_range)
+        _, Vr = carve_model(d, h, Vi, rho_t=rho_t_al, Y_t=Y_t_al, rho_p=rho_p_93w, E=70e9, nu=0.33)
+        data_rows.append({'d': d, 'h': h, 'Vi': Vi, 'rho_t': rho_t_al, 'Y_t': Y_t_al, 
+                          'rho_p': rho_p_93w, 'Y_p': Y_p_93w, 'theta': theta, 'material_id': 0, 'Vr': Vr})
 
-    for _ in range(num_samples):
-        d = float(rng.uniform(d_low, d_high))
-        h = float(rng.uniform(h_low, h_high))
-        Vi = float(rng.uniform(Vi_low, Vi_high))
-        rho_t = float(rng.uniform(rho_t_low, rho_t_high))
-        Y_t = float(rng.uniform(Y_t_low, Y_t_high))
-        rho_p = float(rng.uniform(rho_p_low, rho_p_high))
-        Y_p = float(rng.uniform(Y_p_low, Y_p_high))
-        theta = float(rng.uniform(theta_low, theta_high))
-        material_id = int(rng.integers(0, 10))
+    # --- 任务 1: 不锈钢球 -> 铝板 (Carve 模型) ---
+    # 不锈钢典型参数: rho=7900, Y=550MPa (相对于钨合金更轻、强度更低)
+    rho_p_ss, Y_p_ss = 7900.0, 550e6
+    for _ in range(num_samples_per_task):
+        d, h, Vi, theta = rng.uniform(*d_range), rng.uniform(*h_range), rng.uniform(*Vi_range), rng.uniform(*theta_range)
+        # 不锈钢球密度低，动能小，残余速度通常会明显低于钨球
+        _, Vr = carve_model(d, h, Vi, rho_t=rho_t_al, Y_t=Y_t_al, rho_p=rho_p_ss, E=70e9, nu=0.33)
+        data_rows.append({'d': d, 'h': h, 'Vi': Vi, 'rho_t': rho_t_al, 'Y_t': Y_t_al, 
+                          'rho_p': rho_p_ss, 'Y_p': Y_p_ss, 'theta': theta, 'material_id': 1, 'Vr': Vr})
 
-        # call each selected model and append a row per model
-        if 'carve' in models:
-            _, Vr = carve_model(d, h, Vi, rho_t=rho_t, Y_t=Y_t, rho_p=rho_p)
-            rows.append([d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta])
-            meta.append(material_id)
-            labels.append(Vr)
+    # --- 任务 2: 93W 钨合金球 -> 高碳钢 (师姐模型) ---
+    rho_t_hcs, Y_t_hcs = 7850.0, 850e6
+    for _ in range(num_samples_per_task):
+        d, h, Vi, theta = rng.uniform(*d_range), rng.uniform(*h_range), rng.uniform(*Vi_range), rng.uniform(*theta_range)
+        Vr = shijie_model(d, h, Vi, rho_t=rho_t_hcs, rho_p=rho_p_93w, tau0=450e6, n=0.12)
+        data_rows.append({'d': d, 'h': h, 'Vi': Vi, 'rho_t': rho_t_hcs, 'Y_t': Y_t_hcs, 
+                          'rho_p': rho_p_93w, 'Y_p': Y_p_93w, 'theta': theta, 'material_id': 2, 'Vr': Vr})
 
-        if 'shijie' in models:
-            Vr = shijie_model(d, h, Vi, rho_t=rho_t, rho_p=rho_p)
-            rows.append([d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta])
-            meta.append(material_id)
-            labels.append(Vr)
+    # --- 任务 3: 93W 钨合金球 -> Q235 钢板 (谢张检模型) ---
+    rho_t_q235, Y_t_q235 = 7850.0, 235e6
+    for _ in range(num_samples_per_task):
+        d, h, Vi, theta = rng.uniform(*d_range), rng.uniform(*h_range), rng.uniform(*Vi_range), rng.uniform(*theta_range)
+        _, Vr = xie_zhangjian_model(d, h, theta, Vi, rho_t=rho_t_q235, rho_p=rho_p_93w, sig_st=400e6, sig_sp=Y_p_93w)
+        data_rows.append({'d': d, 'h': h, 'Vi': Vi, 'rho_t': rho_t_q235, 'Y_t': Y_t_q235, 
+                          'rho_p': rho_p_93w, 'Y_p': Y_p_93w, 'theta': theta, 'material_id': 3, 'Vr': Vr})
 
-        if 'xie' in models:
-            # xie model expects diameter, h, theta, Vi and material strengths
-            _, Vr = xie_zhangjian_model(d, h, theta, Vi,
-                                        rho_t=rho_t, rho_p=rho_p,
-                                        sig_st=Y_t, sig_sp=Y_p)
-            rows.append([d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta])
-            meta.append(material_id)
-            labels.append(Vr)
-
-    X = np.array(rows, dtype=float)
-    meta_arr = np.array(meta, dtype=int)
-    Y = np.array(labels, dtype=float)
-
-    # save CSVs for convenience
-    df = pd.DataFrame(X, columns=['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta'])
-    df['material_id'] = meta_arr
-    df['Vr'] = Y
-
-    out_csv = 'WarmUpData_generate/generated_physics_dataset.csv'
-    df.to_csv(out_csv, index=False)
-
-    return X, meta_arr, Y
-
+    # 构建与保存
+    df = pd.DataFrame(data_rows)
+    os.makedirs('WarmUpData_generate', exist_ok=True)
+    out_path = 'WarmUpData_generate/multi_material_physics_dataset.csv'
+    df.to_csv(out_path, index=False, encoding='gbk')
+    
+    print(f"数据生成成功！保存路径: {out_path}")
+    print("各任务样本分布:")
+    print(df['material_id'].value_counts().sort_index().rename({
+        0: '铝板-93W(Carve)', 1: '铝板-不锈钢(Carve)', 2: '高碳钢-93W(Shijie)', 3: 'Q235-93W(Xie)'
+    }))
+    return df
 
 if __name__ == '__main__':
-    X, meta, Y = generate_dataset(num_samples=500, models=('carve', 'shijie', 'xie'), seed=42)
-    print('Generated dataset shapes:', X.shape, meta.shape, Y.shape)
-    print('Saved to WarmUpData_generate/generated_physics_dataset.csv')
+    generate_dataset(num_samples_per_task=1000)

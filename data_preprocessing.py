@@ -4,283 +4,195 @@ import pandas as pd
 import torch
 import numpy as np
 import os
-
+from torch.utils.data import Dataset, DataLoader
 
 class DataPreprocessor:
-    """Data Preprocessor Class for normalization and missing value handling."""
+    """
+    针对 Meta-PIGAN 优化的高级预处理器
+    支持：
+    1. 物理特征的 Min-Max 归一化。
+    2. 材料 ID (Meta-index) 的保持。
+    3. 靶后速度 (Vr) 的归一化与反归一化。
+    4. 缺失值 (NaN) 的中位数自动填充。
+    """
 
     def __init__(self, min_max_path='min_max_values.csv'):
         """
-        Initialize the preprocessor.
-
+        初始化预处理器。
         Args:
-            min_max_path: Path to CSV file for saving/loading min-max values.
+            min_max_path: 保存/读取归一化参数的 CSV 路径。
         """
         self.min_max_path = min_max_path
         self.min_values = None
         self.max_values = None
-        self.median_values = None  # Stores median values for NaN filling
-        self.numerical_features = None
+        self.median_values = None
+        self.feature_cols = None
+        self.label_col = None
 
-    def fit(self, train_data, test_data):
+    def fit(self, data, feature_cols, label_col):
         """
-        Fit the preprocessor, calculate and save normalization parameters.
-        Important: Statistics are calculated using ONLY the training set to avoid data leakage.
-
+        计算归一化参数，只基于训练集以防止数据泄露。
+        
         Args:
-            train_data: Training set DataFrame.
-            test_data: Test set DataFrame.
-
-        Returns:
-            Tuple of tensors: (train_features, train_labels, test_features, test_labels)
+            data: 训练集 DataFrame (包含物理特征和标签)
+            feature_cols: 需要归一化的 8 个物理特征列名列表
+            label_col: 标签列名 (如 'Vr')
         """
-        # ===== Use only training features for statistics =====
-        train_features = train_data.iloc[:, :-1]
-        test_features = test_data.iloc[:, :-1]
+        self.feature_cols = feature_cols
+        self.label_col = label_col
+        
+        # 提取需要数值处理的列（物理特征 + 标签）
+        numeric_cols = feature_cols + [label_col]
+        
+        # ===== 1. 计算中位数用于填充 NaN =====
+        self.median_values = data[numeric_cols].median(skipna=True)
+        # 极端情况处理：如果某列全是 NaN，填充为 0
+        if self.median_values.isnull().any():
+            self.median_values = self.median_values.fillna(0)
 
-        # Identify numerical features
-        self.numerical_features = train_features.dtypes[train_features.dtypes != 'object'].index
+        # ===== 2. 填充后计算 Min/Max =====
+        filled_data = data[numeric_cols].fillna(self.median_values)
+        self.min_values = filled_data.min(axis=0)
+        self.max_values = filled_data.max(axis=0)
 
-        # ===== Check for NaNs =====
-        nan_counts = train_features[self.numerical_features].isnull().sum()
-        if nan_counts.sum() > 0:
-            print("NaN detected in training set:")
-            print(nan_counts[nan_counts > 0])
-
-        # ===== Calculate Median (Train Set Only) =====
-        self.median_values = train_features[self.numerical_features].median(skipna=True)
-
-        # Check if any column is all NaN
-        nan_medians = self.median_values.isnull()
-        if nan_medians.any():
-            print(f"Warning: Columns {list(nan_medians[nan_medians].index)} are all NaN. Filling with 0.")
-            self.median_values.fillna(0, inplace=True)
-
-        # ===== Fill NaNs =====
-        # Fill training set
-        train_features_filled = train_features.copy()
-        train_features_filled[self.numerical_features] = train_features_filled[
-            self.numerical_features
-        ].fillna(self.median_values)
-
-        # Fill test set (using training set medians)
-        test_features_filled = test_features.copy()
-        test_features_filled[self.numerical_features] = test_features_filled[
-            self.numerical_features
-        ].fillna(self.median_values)
-
-        # ===== Calculate Min/Max (Based on filled training set) =====
-        self.min_values = train_features_filled[self.numerical_features].min(axis=0)
-        self.max_values = train_features_filled[self.numerical_features].max(axis=0)
-
-        # ===== Save Parameters =====
+        # ===== 3. 保存参数至本地 =====
         params_df = pd.DataFrame({
             'min': self.min_values,
             'max': self.max_values,
             'median': self.median_values
         })
         params_df.to_csv(self.min_max_path, index=True, encoding='gbk')
-        print(f"Normalization parameters saved to: {self.min_max_path}")
-
-        # ===== Min-Max Normalization to [0, 1] =====
-        train_features_norm = pd.DataFrame(index=train_features_filled.index)
-        test_features_norm = pd.DataFrame(index=test_features_filled.index)
-
-        for col in self.numerical_features:
-            min_val = self.min_values[col]
-            max_val = self.max_values[col]
-            denominator = max_val - min_val
-
-            if denominator < 1e-8:
-                # Avoid division by zero for constant columns
-                train_features_norm[col] = train_features_filled[col]
-                test_features_norm[col] = test_features_filled[col]
-            else:
-                train_features_norm[col] = (train_features_filled[col] - min_val) / denominator
-                test_features_norm[col] = (test_features_filled[col] - min_val) / denominator
-
-        # ===== Final NaN Check =====
-        if train_features_norm.isnull().sum().sum() > 0:
-            print("Warning: NaN detected in training set after normalization!")
-        if test_features_norm.isnull().sum().sum() > 0:
-            print("Warning: NaN detected in test set after normalization!")
-
-        # Convert to tensors
-        train_features_tensor = torch.tensor(train_features_norm.values, dtype=torch.float)
-        test_features_tensor = torch.tensor(test_features_norm.values, dtype=torch.float)
-        train_labels = torch.tensor(train_data.iloc[:, -1].values, dtype=torch.float).view(-1, 1)
-        test_labels = torch.tensor(test_data.iloc[:, -1].values, dtype=torch.float).view(-1, 1)
-
-        return train_features_tensor, train_labels, test_features_tensor, test_labels
-
-    def load_min_max(self):
-        """
-        Load saved normalization parameters.
-
-        Returns:
-            bool: True if successful, False otherwise.
-        """
-        if not os.path.exists(self.min_max_path):
-            print(f"Warning: Normalization parameter file {self.min_max_path} not found.")
-            return False
-
-        params_df = pd.read_csv(self.min_max_path, index_col=0, encoding='gbk')
-        self.min_values = params_df['min']
-        self.max_values = params_df['max']
-
-        # Compatibility for older versions without 'median'
-        if 'median' in params_df.columns:
-            self.median_values = params_df['median']
-        else:
-            self.median_values = pd.Series(0, index=self.min_values.index)
-
-        self.numerical_features = self.min_values.index
-        print(f"Loaded normalization parameters: {self.min_max_path}")
-        return True
+        print(f"数据统计特征已保存至: {self.min_max_path}")
 
     def transform(self, data):
         """
-        Transform new data using saved parameters.
-
-        Args:
-            data: DataFrame to transform.
-
-        Returns:
-            tensor: Transformed feature tensor.
+        执行归一化转换。
+        返回：物理特征的归一化 Tensor。
         """
-        if self.min_values is None or self.max_values is None:
-            raise ValueError("Please call fit() or load_min_max() first.")
+        if self.min_values is None:
+            if not self.load_min_max():
+                raise ValueError("未找到归一化参数，请先调用 fit()。")
 
-        # Extract features (remove label column if present)
-        if '侵彻深度' in data.columns:
-            features = data.iloc[:, :-1].copy()
-        else:
-            features = data.copy()
+        # 提取物理特征并填充缺失值
+        features = data[self.feature_cols].copy()
+        features = features.fillna(self.median_values[self.feature_cols])
 
-        # Fill NaNs with saved medians
-        features[self.numerical_features] = features[self.numerical_features].fillna(self.median_values)
-
-        # Fallback fill for safety
-        if features[self.numerical_features].isnull().any().any():
-            features[self.numerical_features] = features[self.numerical_features].fillna(0)
-
-        # Normalize
+        # 执行 Min-Max 归一化
         features_norm = pd.DataFrame(index=features.index)
-        for col in self.numerical_features:
+        for col in self.feature_cols:
             min_val = self.min_values[col]
             max_val = self.max_values[col]
             denominator = max_val - min_val
 
             if denominator < 1e-8:
-                features_norm[col] = features[col]
+                # 避免常数列导致除以零
+                features_norm[col] = 0.0
             else:
                 features_norm[col] = (features[col] - min_val) / denominator
 
         return torch.tensor(features_norm.values, dtype=torch.float)
 
-    def inverse_transform(self, normalized_value, feature_name='侵彻深度'):
+    def load_min_max(self):
+        """从本地加载参数文件"""
+        if not os.path.exists(self.min_max_path):
+            print(f"警告：未找到文件 {self.min_max_path}")
+            return False
+
+        params_df = pd.read_csv(self.min_max_path, index_col=0, encoding='gbk')
+        self.min_values = params_df['min']
+        self.max_values = params_df['max']
+        self.median_values = params_df['median']
+        # 自动推断特征列名（排除 Vr 标签）
+        self.feature_cols = [c for c in self.min_values.index if c != 'Vr']
+        return True
+
+    def inverse_transform(self, normalized_value, column_name='Vr'):
         """
-        Inverse transform normalized values to original scale.
-
-        Args:
-            normalized_value: Normalized value.
-            feature_name: Name of the feature.
-
-        Returns:
-            Original value.
+        将归一化后的 [0, 1] 结果还原回原始物理单位。
         """
-        if self.min_values is None or self.max_values is None:
-            raise ValueError("Please call fit() or load_min_max() first.")
-
-        min_val = self.min_values[feature_name]
-        max_val = self.max_values[feature_name]
+        if self.min_values is None:
+            self.load_min_max()
+            
+        min_val = self.min_values[column_name]
+        max_val = self.max_values[column_name]
         return normalized_value * (max_val - min_val) + min_val
 
 
-def load_data(train_path, test_path, encoding='gbk'):
+# ==========================================
+# 辅助类与函数
+# ==========================================
+
+class MetaPenetrationDataset(Dataset):
+    """适配 Meta 架构的 PyTorch Dataset"""
+    def __init__(self, features, labels, material_idxs):
+        self.features = features   # 已经是 Tensor
+        self.labels = labels       # 已经是 Tensor (batch, 1)
+        self.material_idxs = material_idxs # 已经是 Tensor (Long)
+
+    def __len__(self):
+        return len(self.features)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.labels[idx], self.material_idxs[idx]
+
+
+def load_raw_csv(path, encoding='gbk'):
+    """读取 CSV，处理可能的编码和数据类型问题"""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"文件不存在: {path}")
+    return pd.read_csv(path, encoding=encoding)
+
+
+def create_meta_dataloaders(bundle, batch_size=64, shuffle=True):
     """
-    Load CSV data files.
-
-    Args:
-        train_path: Path to training CSV.
-        test_path: Path to test CSV.
-        encoding: File encoding.
-
-    Returns:
-        train_data, test_data: Pandas DataFrames.
+    从数据包创建 DataLoader。
+    bundle: (feat_tensor, label_tensor, meta_tensor)
     """
-    train_data = pd.read_csv(train_path, encoding=encoding, dtype={'弹体长度': float})
-    test_data = pd.read_csv(test_path, encoding=encoding, dtype={'弹体长度': float})
-
-    print(f"Train set size: {train_data.shape}")
-    print(f"Test set size: {test_data.shape}")
-
-    return train_data, test_data
+    dataset = MetaPenetrationDataset(*bundle)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
 
 
-def create_data_loaders(train_features, train_labels, test_features, test_labels,
-                        train_batch_size=None, test_batch_size=1, shuffle_train=True):
+def preprocess_meta_pipeline(phys_path, real_path, feature_cols, label_col, material_id_col, batch_size=64):
     """
-    Create PyTorch DataLoaders.
-
-    Args:
-        train_features: Training feature tensor.
-        train_labels: Training label tensor.
-        test_features: Test feature tensor.
-        test_labels: Test label tensor.
-        train_batch_size: Batch size for training (default: all).
-        test_batch_size: Batch size for testing.
-        shuffle_train: Whether to shuffle training data.
-
-    Returns:
-        train_loader, test_loader
+    完整的数据预处理管道。
     """
-    if train_batch_size is None:
-        train_batch_size = len(train_features)
+    # 1. 加载原始数据
+    df_phys = load_raw_csv(phys_path)
+    df_real = load_raw_csv(real_path)
+    
+    # 2. 合并以计算归一化基准（确保物理尺度统一）
+    df_all = pd.concat([df_phys, df_real], axis=0)
+    
+    # 3. 初始化并拟合预处理器
+    preprocessor = DataPreprocessor()
+    preprocessor.fit(df_all, feature_cols, label_col)
+    
+    # 4. 辅助函数：将 DataFrame 转换为 Tensor 元组 (Bundle)
+    def df_to_bundle(df):
+        feat_tensor = preprocessor.transform(df)
+        label_tensor = torch.tensor(df[label_col].values, dtype=torch.float).view(-1, 1)
+        meta_tensor = torch.tensor(df[material_id_col].values, dtype=torch.long)
+        return (feat_tensor, label_tensor, meta_tensor)
 
-    train_dataset = torch.utils.data.TensorDataset(train_features, train_labels)
-    test_dataset = torch.utils.data.TensorDataset(test_features, test_labels)
-
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=train_batch_size, shuffle=shuffle_train
-    )
-    test_loader = torch.utils.data.DataLoader(
-        test_dataset, batch_size=test_batch_size, shuffle=False
-    )
-
-    return train_loader, test_loader
-
-
-def preprocess_pipeline(train_path, test_path, min_max_path='min_max_values.csv',
-                        train_batch_size=None, test_batch_size=1):
-    """
-    Full data preprocessing pipeline.
-
-    Returns:
-        train_loader, test_loader, preprocessor
-    """
-    # 1. Load Data
-    train_data, test_data = load_data(train_path, test_path)
-
-    # 2. Init and Fit Preprocessor
-    preprocessor = DataPreprocessor(min_max_path)
-    train_features, train_labels, test_features, test_labels = preprocessor.fit(train_data, test_data)
-
-    # 3. Create Loaders
-    train_loader, test_loader = create_data_loaders(
-        train_features, train_labels, test_features, test_labels,
-        train_batch_size, test_batch_size
-    )
-
-    print(f"Data preprocessing completed.")
-    return train_loader, test_loader, preprocessor
+    # 5. 打包
+    # 阶段1需要的混合数据 (随机打乱)
+    df_combined = pd.concat([df_phys, df_real], axis=0).sample(frac=1).reset_index(drop=True)
+    combined_bundle = df_to_bundle(df_combined)
+    
+    # 阶段2需要的纯实验数据
+    real_bundle = df_to_bundle(df_real)
+    
+    print("数据预处理流水线执行完毕。")
+    return combined_bundle, real_bundle, preprocessor
 
 
 if __name__ == "__main__":
-    # Test execution
-    train_path = './train1/train_data1.csv'
-    test_path = './train1/test_data1.csv'
-
-    train_loader, test_loader, preprocessor = preprocess_pipeline(
-        train_path, test_path, train_batch_size=32
-    )
+    # 测试代码
+    PHYS_COLS = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
+    
+    # 假设文件已存在
+    # combined, real, prep = preprocess_meta_pipeline(
+    #     'multi_material_physics_dataset.csv', 
+    #     'train_data1.csv', 
+    #     PHYS_COLS, 'Vr', 'material_id'
+    # )

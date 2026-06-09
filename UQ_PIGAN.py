@@ -1,9 +1,3 @@
-# UQ-PIGAN.py
-"""
-Complete PID-GAN training + generation pipeline for uncertainty quantification
-based on training-set error.
-"""
-
 import os
 import time
 import torch
@@ -15,111 +9,113 @@ from torch.utils.data import Dataset, DataLoader
 
 from config import *
 import random
-from data_preprocessing import DataPreprocessor, load_data
+from data_preprocessing import preprocess_meta_pipeline
+from config import *
+
+# 一键获取所有数据包
+combined_bundle, real_bundle, preprocessor = preprocess_meta_pipeline(
+    phys_path=PHYSICS_DATA_PATH,
+    real_path=TRAIN_CSV_PATH,
+    feature_cols=META_PHYSICAL_FEATURES,
+    label_col=LABEL_FEATURE,
+    material_id_col=MATERIAL_ID_FEATURE
+)
 from physics_model import hybrid_physics_model
+from physics_models import carve_model
+from physics_models import shijie_model, xie_zhangjian_model
 
-random.seed(2025)
+random.seed(2026)
 
 
-def calculate_physics_uncertainty(train_features, train_labels, preprocessor):
-    """Estimate physics-model uncertainty from training data."""
-    velocity_norm = train_features[:, 3]
-    min_v = preprocessor.min_values['侵彻速度']
-    max_v = preprocessor.max_values['侵彻速度']
-    velocity_real = velocity_norm * (max_v - min_v) + min_v
-
-    real_features = np.zeros_like(train_features)
-    for i, fname in enumerate(IMPACT_FEATURES):
-        min_val = preprocessor.min_values[fname]
-        max_val = preprocessor.max_values[fname]
-        real_features[:, i] = train_features[:, i] * (max_val - min_val) + min_val
-
-    m, d, l, v, fc, psi = [real_features[:, i] for i in range(6)]
-
-    h_pred = np.array([
-        hybrid_physics_model(m[i], d[i], l[i], v[i], fc[i], psi[i])
-        if v[i] < V_JONES_MAX else None
-        for i in range(len(train_features))
-    ])
-
-    h_real = train_labels.squeeze()
-
-    mask_forrestal = velocity_real < V_FORRESTAL_MAX
-    if mask_forrestal.sum() > 0:
-        err_f = np.abs(h_real[mask_forrestal] - h_pred[mask_forrestal]) / (np.abs(h_real[mask_forrestal]) + 1e-6)
-        uncertainty_forrestal = float(np.mean(err_f))
+def call_specific_physics_model(material_idx, d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta):
+    """根据材料ID调用对应的物理专家模型"""
+    if material_idx == 0 or material_idx == 1: # 铝板任务
+        # 任务0: 93W-Al, 任务1: SS-Al 都用 Carve
+        _, Vr = carve_model(d, h, Vi, rho_t=rho_t, Y_t=Y_t, rho_p=rho_p, E=70e9, nu=0.33)
+    elif material_idx == 2: # 高碳钢任务
+        # 任务2: 用师姐模型
+        _, Vr = shijie_model(d, h, Vi, rho_t=rho_t, rho_p=rho_p, tau0=450e6, n=0.12)
+    elif material_idx == 3: # Q235 任务
+        # 任务3: 用谢张检模型
+        _, Vr = xie_zhangjian_model(d, h, theta, Vi, rho_t=rho_t, rho_p=rho_p, sig_st=400e6)
     else:
-        uncertainty_forrestal = 0.10
-
-    mask_jones = (velocity_real >= V_FORRESTAL_MAX) & (velocity_real < V_JONES_MAX)
-    if mask_jones.sum() > 0:
-        err_j = np.abs(h_real[mask_jones] - h_pred[mask_jones]) / (np.abs(h_real[mask_jones]) + 1e-6)
-        uncertainty_jones = float(np.mean(err_j))
-    else:
-        uncertainty_jones = 0.20
-
-    return uncertainty_forrestal, uncertainty_jones
+        Vr = 0.0
+    return Vr
 
 
-def compute_physics_consistency(data, label, preprocessor, uncertainty_forrestal, uncertainty_jones, kappa=KAPPA_PHYSICS):
-    """Compute physics consistency score using the Forrestal-Jones model."""
-    device = data.device
-    batch_size = data.shape[0]
-
-    data_np = data.detach().cpu().numpy()
+def compute_physics_consistency_meta(data_tensor, label_vr, material_idxs, preprocessor, kappa=KAPPA_PHYSICS):
+    """计算 Meta 版物理一致性评分"""
+    device = data_tensor.device
+    batch_size = data_tensor.shape[0]
+    
+    # 1. 反归一化物理参数
+    data_np = data_tensor.detach().cpu().numpy()
     real_features = np.zeros_like(data_np)
-    for i, fname in enumerate(IMPACT_FEATURES):
+    for i, fname in enumerate(META_PHYSICAL_FEATURES):
         min_val = preprocessor.min_values[fname]
         max_val = preprocessor.max_values[fname]
         real_features[:, i] = data_np[:, i] * (max_val - min_val) + min_val
 
-    m, d, l, v, fc, psi = [real_features[:, i] for i in range(6)]
+    # 2. 逐样本计算物理分
+    vr_generated = label_vr.detach().cpu().numpy().squeeze()
+    physics_scores = []
 
-    h_pred = np.array([
-        hybrid_physics_model(m[i], d[i], l[i], v[i], fc[i], psi[i])
-        for i in range(batch_size)
-    ])
+    for i in range(batch_size):
+        params = real_features[i]
+        m_idx = material_idxs[i].item()
+        # 调用专家模型
+        vr_theoretical = call_specific_physics_model(m_idx, *params)
+        # 相对误差
+        rel_error = np.abs(vr_generated[i] - vr_theoretical) / (np.abs(vr_theoretical) + 1e-6)
+        # 高斯核映射
+        score = np.exp(-0.5 * (rel_error / kappa)**2)
+        physics_scores.append(score)
 
-    h_real = label.detach().cpu().numpy().squeeze()
-    h_real_safe = np.where(np.abs(h_real) < 1e-3, 1e-3, h_real)
-    relative_error = np.abs(h_real - h_pred) / np.abs(h_real_safe)
+    return torch.FloatTensor(physics_scores).to(device).view(-1, 1)
 
-    sigma = np.zeros(batch_size)
-    mask_forrestal = v < V_FORRESTAL_MAX
-    mask_jones = (v >= V_FORRESTAL_MAX) & (v < V_JONES_MAX)
-    mask_invalid = v >= V_JONES_MAX
-
-    sigma[mask_forrestal] = uncertainty_forrestal
-    sigma[mask_jones] = uncertainty_jones
-    sigma[mask_invalid] = UNCERTAINTY_INVALID
-
-    physics_score = np.exp(-0.5 * ((relative_error - sigma) / (kappa * sigma + 1e-6)) ** 2)
-    physics_score[mask_invalid] = 0.0
-    physics_score[np.isnan(physics_score)] = 0.5
-
-    return torch.FloatTensor(physics_score).to(device)
-
-
-class PenetrationDataset(Dataset):
-    def __init__(self, features, labels):
+META_PHYSICAL_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
+class MetaPenetrationDataset(Dataset):
+    def __init__(self, features, labels, material_idxs):
         self.features = torch.FloatTensor(features) if not isinstance(features, torch.Tensor) else features
-        self.labels = torch.FloatTensor(labels) if not isinstance(labels, torch.Tensor) else labels
-        if self.labels.dim() == 1:
-            self.labels = self.labels.unsqueeze(1)
-        self.material_idxs = torch.LongTensor(material_idxs)
-    def __len__(self):  # 返回数据集样本数量
+        self.labels = torch.FloatTensor(labels).view(-1, 1) if not isinstance(labels, torch.Tensor) else labels
+        # 修正这里：确保 material_idxs 被正确保存为 Tensor
+        self.material_idxs = torch.LongTensor(material_idxs) if not isinstance(material_idxs, torch.Tensor) else material_idxs
+        
+    def __len__(self):
         return len(self.features)
 
     def __getitem__(self, idx):
         return self.features[idx], self.labels[idx], self.material_idxs[idx]
 
-
-def load_and_normalize_data():
+def load_and_normalize_data():#只调用一个文件
     print("=" * 50 + "\nLoading data...\n" + "=" * 50)
     train_df, test_df = load_data(TRAIN_CSV_PATH, TEST_CSV_PATH)
     preprocessor = DataPreprocessor(min_max_path=MIN_MAX_PATH)
     train_features, train_labels, test_features, test_labels = preprocessor.fit(train_df, test_df)
     return train_features.numpy(), train_labels.numpy(), test_features.numpy(), test_labels.numpy(), preprocessor
+
+
+def load_dual_datasets_and_normalize():
+    # 1. 加载物理模型生成的合成数据 (4000条)
+    df_physics = pd.read_csv('WarmUpData_generate/multi_material_physics_dataset.csv')
+    
+    # 2. 加载真实的实验数据 (较少)
+    df_real = pd.read_csv('train1/train_data1.csv') # 假设路径
+    
+    # 确保两者的列顺序一致 (d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta, material_id, Vr)
+    cols = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta', 'material_id', 'Vr']
+    df_physics = df_physics[cols]
+    df_real = df_real[cols]
+    
+    # 合并数据集用于前期训练
+    df_combined = pd.concat([df_physics, df_real], axis=0).sample(frac=1).reset_index(drop=True)
+    
+    # 使用 DataPreprocessor 进行归一化 (基于合并后的数据分布)
+    preprocessor = DataPreprocessor()
+    # 这里的 fit 逻辑需要适配你的新 8 维特征
+    # ... 
+    
+    return df_combined, df_real, preprocessor
 
 
 class Generator(nn.Module):
@@ -224,141 +220,134 @@ class Discriminator(nn.Module):
         return self.model(x)
 
 
-def train_pidgan(train_features, train_labels, preprocessor, uncertainty_forrestal, uncertainty_jones):
-    """Train PID-GAN and save checkpoints and logs."""
-    print("=" * 50 + "\nInitializing model...\n" + "=" * 50)
+def train_meta_pigan(combined_bundle, real_data_bundle, preprocessor):
+    """
+    双阶段训练 Meta-PIGAN
+    combined_bundle: (features, labels, material_idxs) -> 物理合成 + 实验数据
+    real_data_bundle: (features, labels, material_idxs) -> 仅实验数据
+    """
+    print("=" * 50 + "\nInitializing Meta-PIGAN model...\n" + "=" * 50)
     device = torch.device(DEVICE if torch.cuda.is_available() else 'cpu')
-    dataset = PenetrationDataset(train_features, train_labels)
-    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
 
-    label_mean, label_std = train_labels.mean(), train_labels.std()
-    output_scale = label_std * 3
+    # 1. 准备两个阶段的 DataLoader
+    # 阶段1: 混合数据
+    feat_c, lab_c, meta_c = combined_bundle
+    dataset_combined = MetaPenetrationDataset(feat_c, lab_c, meta_c)
+    loader_combined = DataLoader(dataset_combined, batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
+    
+    # 阶段2: 纯实验数据
+    feat_r, lab_r, meta_r = real_data_bundle
+    dataset_real = MetaPenetrationDataset(feat_r, lab_r, meta_r)
+    loader_real = DataLoader(dataset_real, batch_size=min(len(feat_r), BATCH_SIZE), shuffle=True)
 
-    G = Generator(LATENT_DIM, CONDITION_DIM, GENERATOR_HIDDEN_DIMS, output_scale=output_scale).to(device)
-    D = Discriminator(CONDITION_DIM, DISCRIMINATOR_HIDDEN_DIMS).to(device)
+    # 2. 初始化 Meta 模型 (Physical_dim=8, Meta_Dim=4, num_materials=4)
+    # num_materials 根据你之前的定义设定为 4
+    G = Generator(LATENT_DIM, 8, 4, 4, GENERATOR_HIDDEN_DIMS).to(device)
+    D = Discriminator(8, 4, 4, DISCRIMINATOR_HIDDEN_DIMS).to(device)
 
+    # 3. 优化器与调度器
     optimizer_G = optim.Adam(G.parameters(), lr=LEARNING_RATE_G, betas=(0.5, 0.999))
     optimizer_D = optim.Adam(D.parameters(), lr=LEARNING_RATE_D, betas=(0.5, 0.999))
     scheduler_G = optim.lr_scheduler.StepLR(optimizer_G, step_size=2000, gamma=0.8)
     scheduler_D = optim.lr_scheduler.StepLR(optimizer_D, step_size=2000, gamma=0.9)
     criterion = nn.BCELoss()
 
-    target_mean = torch.tensor(label_mean, device=device)
-    target_std = torch.tensor(label_std, device=device)
+    # 统计量用于分布匹配损失 (针对实验数据)
+    target_mean = torch.tensor(lab_r.mean(), device=device)
+    target_std = torch.tensor(lab_r.std(), device=device)
 
     training_history = []
-
-    print("=" * 50 + "\nStart training...\n" + "=" * 50)
+    print("=" * 50 + "\nStart dual-stage training...\n" + "=" * 50)
     start_time = time.time()
 
-    for epoch in range(1, NUM_EPOCHS + 1):
+    # 定义双阶段 Epoch (例如前 3000 轮混合，后 2000 轮微调)
+    WARMUP_EPOCHS = 3000 
+    TOTAL_EPOCHS = 5000
+
+    for epoch in range(1, TOTAL_EPOCHS + 1):
         epoch_start_time = time.time()
-        d_losses, g_losses, d_real_accs, d_fake_accs = [], [], [], []
-        avg_real_physics, avg_fake_physics, avg_invalid_ratios = [], [], []
+        
+        # 【核心逻辑：阶段切换】
+        if epoch <= WARMUP_EPOCHS:
+            current_loader = loader_combined
+            stage_tag = "Warm-up"
+        else:
+            current_loader = loader_real
+            stage_tag = "Fine-tune"
 
-        for real_conditions, real_labels in dataloader:
-            batch_size = real_conditions.size(0)
-            real_conditions, real_labels = real_conditions.to(device), real_labels.to(device)
+        d_losses, g_losses, avg_fake_physics = [], [], []
 
-            real_label_smooth = torch.FloatTensor(batch_size, 1).uniform_(0.9, 1.0).to(device)
-            fake_label_smooth = torch.FloatTensor(batch_size, 1).uniform_(0.0, 0.1).to(device)
+        for real_phys_cond, real_vr, m_idx in current_loader:
+            batch_sz = real_phys_cond.size(0)
+            real_phys_cond, real_vr, m_idx = real_phys_cond.to(device), real_vr.to(device), m_idx.to(device)
 
-            real_physics_scores = compute_physics_consistency(
-                real_conditions, real_labels, preprocessor, uncertainty_forrestal, uncertainty_jones
+            # 标签平滑
+            real_label_smooth = torch.FloatTensor(batch_sz, 1).uniform_(0.9, 1.0).to(device)
+            fake_label_smooth = torch.FloatTensor(batch_sz, 1).uniform_(0.0, 0.1).to(device)
+
+            # A. 计算真实数据的 Meta 物理一致性得分
+            real_physics_scores = compute_physics_consistency_meta(
+                real_phys_cond, real_vr, m_idx, preprocessor
             )
 
-            noise = torch.randn(batch_size, LATENT_DIM, device=device)
-            fake_labels = G(noise, real_conditions)
+            # B. 生成器产生假残余速度
+            noise = torch.randn(batch_sz, LATENT_DIM, device=device)
+            fake_vr = G(noise, real_phys_cond, m_idx)
 
-            fake_physics_scores = compute_physics_consistency(
-                real_conditions, fake_labels, preprocessor, uncertainty_forrestal, uncertainty_jones
+            # C. 计算生成数据的 Meta 物理一致性得分
+            fake_physics_scores = compute_physics_consistency_meta(
+                real_phys_cond, fake_vr, m_idx, preprocessor
             )
 
+            # D. 训练判别器 D
             optimizer_D.zero_grad()
-            d_real_loss = criterion(D(real_conditions, real_labels, real_physics_scores), real_label_smooth)
-            d_fake_loss = criterion(
-                D(real_conditions, fake_labels.detach(), fake_physics_scores.detach()),
-                fake_label_smooth
-            )
-            d_loss = d_real_loss + d_fake_loss
+            # 判别器现在输入：物理特征 + 速度 + 物理分 + 材料ID(Embedding)
+            d_real_out = D(real_phys_cond, real_vr, real_physics_scores, m_idx)
+            d_fake_out = D(real_phys_cond, fake_vr.detach(), fake_physics_scores.detach(), m_idx)
+            
+            d_loss = criterion(d_real_out, real_label_smooth) + criterion(d_fake_out, fake_label_smooth)
             d_loss.backward()
             optimizer_D.step()
 
+            # E. 训练生成器 G
             optimizer_G.zero_grad()
-            d_fake_output = D(real_conditions, fake_labels, fake_physics_scores)
-            g_adv_loss = criterion(d_fake_output, real_label_smooth)
-            g_dist_loss = torch.abs(fake_labels.mean() - target_mean) + torch.abs(fake_labels.std() - target_std)
+            d_fake_output_for_g = D(real_phys_cond, fake_vr, fake_physics_scores, m_idx)
+            
+            g_adv_loss = criterion(d_fake_output_for_g, real_label_smooth) # 对抗损失
+            # 分布匹配损失 (保持生成数据在实验值分布内)
+            g_dist_loss = torch.abs(fake_vr.mean() - target_mean) + torch.abs(fake_vr.std() - target_std)
+            
             g_loss = g_adv_loss + 0.3 * g_dist_loss
             g_loss.backward()
-            torch.nn.utils.clip_grad_norm_(G.parameters(), max_norm=5.0)
             optimizer_G.step()
 
             d_losses.append(d_loss.item())
             g_losses.append(g_loss.item())
-            d_real_accs.append((D(real_conditions, real_labels, real_physics_scores) > 0.5).float().mean().item())
-            d_fake_accs.append((d_fake_output < 0.5).float().mean().item())
-            avg_real_physics.append(real_physics_scores.mean().item())
             avg_fake_physics.append(fake_physics_scores.mean().item())
-            avg_invalid_ratios.append((fake_physics_scores == 0.0).float().mean().item())
 
         scheduler_G.step()
         scheduler_D.step()
 
-        epoch_metrics = {
-            'epoch': epoch,
-            'discriminator_loss': np.mean(d_losses),
-            'generator_loss': np.mean(g_losses),
-            'd_real_accuracy': np.mean(d_real_accs),
-            'd_fake_accuracy': np.mean(d_fake_accs),
-            'real_physics_score': np.mean(avg_real_physics),
-            'fake_physics_score': np.mean(avg_fake_physics),
-            'invalid_sample_ratio': np.mean(avg_invalid_ratios),
-            'lr_g': scheduler_G.get_last_lr()[0],
-            'lr_d': scheduler_D.get_last_lr()[0],
-            'epoch_time_s': time.time() - epoch_start_time
-        }
-        training_history.append(epoch_metrics)
-
+        # 日志记录 (略)
         if epoch % 100 == 0 or epoch == 1:
-            print(
-                f"Epoch [{epoch}/{NUM_EPOCHS}] | "
-                f"D Loss: {epoch_metrics['discriminator_loss']:.4f} | "
-                f"G Loss: {epoch_metrics['generator_loss']:.4f} | "
-                f"D(real): {epoch_metrics['d_real_accuracy']:.3f} | "
-                f"D(fake): {epoch_metrics['d_fake_accuracy']:.3f} | "
-                f"eta_real: {epoch_metrics['real_physics_score']:.3f} | "
-                f"eta_fake: {epoch_metrics['fake_physics_score']:.3f} | "
-                f"Overspeed ratio: {epoch_metrics['invalid_sample_ratio']:.2%}"
-            )
+            print(f"Epoch [{epoch}/{TOTAL_EPOCHS}] Stage: {stage_tag} | D Loss: {np.mean(d_losses):.4f} | "
+                  f"G Loss: {np.mean(g_losses):.4f} | Eta_fake: {np.mean(avg_fake_physics):.3f}")
 
-    total_time = time.time() - start_time
-    print("=" * 50 + f"\nTraining finished! Total time: {total_time / 60:.2f} minutes\n" + "=" * 50)
-
-    log_df = pd.DataFrame(training_history)
-    os.makedirs(LOG_DIR, exist_ok=True)
-    log_path = os.path.join(LOG_DIR, 'uq_pigan_training_log.csv')
-    log_df.to_csv(log_path, index=False)
-    print(f"Training log saved to: {log_path}")
-
-    os.makedirs(MODEL_OUTPUT_DIR, exist_ok=True)
-    g_path = os.path.join(MODEL_OUTPUT_DIR, 'uq_pigan_generator.pth')
-    d_path = os.path.join(MODEL_OUTPUT_DIR, 'uq_pigan_discriminator.pth')
-    torch.save(G.state_dict(), g_path)
-    torch.save(D.state_dict(), d_path)
-    print(f"Models saved to: {MODEL_OUTPUT_DIR}/")
-
+    # 保存模型
+    torch.save(G.state_dict(), os.path.join(MODEL_OUTPUT_DIR, 'meta_pigan_g.pth'))
     return G, D
 
 
-def generate_data(G, num_samples, preprocessor, uncertainty_forrestal, uncertainty_jones):
+def generate_data(G, num_samples, preprocessor, target_material_idx=0):
+
     print("=" * 50 + f"\nGenerating {num_samples} samples...\n" + "=" * 50)
     device = torch.device(DEVICE if torch.cuda.is_available() else 'cpu')
     G.eval()
 
     train_df, _ = load_data(TRAIN_CSV_PATH, TEST_CSV_PATH)
-    train_df_filtered = train_df[train_df['侵彻速度'] < 1500]
+    train_df_filtered = train_df[train_df['Vi'] < 1500]
 
-    sampled_conditions = train_df_filtered[IMPACT_FEATURES].sample(n=num_samples, replace=True).values
+    sampled_conditions = train_df_filtered[META_PHYSICAL_FEATURES].sample(n=num_samples, replace=True).values
     normalized_conditions = np.zeros_like(sampled_conditions)
     for i, fname in enumerate(IMPACT_FEATURES):
         min_val, max_val = preprocessor.min_values[fname], preprocessor.max_values[fname]
@@ -369,7 +358,9 @@ def generate_data(G, num_samples, preprocessor, uncertainty_forrestal, uncertain
         for i in range(0, num_samples, BATCH_SIZE):
             batch_conditions = torch.FloatTensor(normalized_conditions[i:i + BATCH_SIZE]).to(device)
             noise = torch.randn(batch_conditions.size(0), LATENT_DIM, device=device)
-            fake_labels = G(noise, batch_conditions).cpu().numpy()
+            # 修正调用：这里显式传入 material_idx
+            m_idx = torch.full((batch_conditions.size(0),), target_material_idx, dtype=torch.long).to(device)
+            fake_labels = G(noise, batch_conditions, m_idx).cpu().numpy()
             batch_data = np.hstack([sampled_conditions[i:i + batch_conditions.size(0)], fake_labels])
             generated_data.append(batch_data)
 
@@ -385,19 +376,15 @@ def generate_data(G, num_samples, preprocessor, uncertainty_forrestal, uncertain
 
 def main():
     print("Step 1: Load data")
-    train_features, train_labels, _, _, preprocessor = load_and_normalize_data()
-    uncertainty_forrestal, uncertainty_jones = calculate_physics_uncertainty(train_features, train_labels, preprocessor)
 
-    global UNCERTAINTY_FORRESTAL, UNCERTAINTY_JONES
-    UNCERTAINTY_FORRESTAL = uncertainty_forrestal
-    UNCERTAINTY_JONES = uncertainty_jones
+    combined_bundle, real_bundle, preprocessor = load_dual_datasets_and_normalize()
 
-    print("\nStep 2: Train PID-GAN model")
-    G, D = train_pidgan(train_features, train_labels, preprocessor, uncertainty_forrestal, uncertainty_jones)
 
+
+    print("\nStep 2: Train META-PIGAN model")
+    G, D = train_meta_pigan(combined_bundle, real_bundle, preprocessor)
     print("\nStep 3: Generate synthetic data")
-    generate_data(G, NUM_GENERATE_SAMPLES, preprocessor, uncertainty_forrestal, uncertainty_jones)
-
+    generate_data(G, 500, preprocessor, target_material_idx=2)
     print("\nAll tasks completed!")
 
 
