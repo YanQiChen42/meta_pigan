@@ -5,7 +5,6 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy import stats
 from scipy.stats import pearsonr, spearmanr, shapiro, jarque_bera
-import seaborn as sns
 import warnings
 import os
 from statsmodels.stats.outliers_influence import variance_inflation_factor

@@ -17,7 +17,7 @@ def generate_dataset(num_samples_per_task=800, seed=42):
     
     # 通用几何与工况采样范围
     d_range = (0.005, 0.015)      # 5mm - 15mm
-    h_range = (0.002, 0.015)      # 2mm - 15mm
+    h_range = (0.004, 0.015)      # 4mm - 15mm
     Vi_range = (200.0, 1600.0)    # 200 - 1600 m/s
     theta_range = (0.0, 45.0)     # 0 - 45 度
 

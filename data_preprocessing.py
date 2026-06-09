@@ -44,14 +44,17 @@ class DataPreprocessor:
         # 提取需要数值处理的列（物理特征 + 标签）
         numeric_cols = feature_cols + [label_col]
         
+        # 尝试将相关列转换为数值类型（将无法转换的值变为 NaN）
+        numeric_data = data[numeric_cols].apply(pd.to_numeric, errors='coerce')
+
         # ===== 1. 计算中位数用于填充 NaN =====
-        self.median_values = data[numeric_cols].median(skipna=True)
+        self.median_values = numeric_data.median(skipna=True)
         # 极端情况处理：如果某列全是 NaN，填充为 0
         if self.median_values.isnull().any():
             self.median_values = self.median_values.fillna(0)
 
         # ===== 2. 填充后计算 Min/Max =====
-        filled_data = data[numeric_cols].fillna(self.median_values)
+        filled_data = numeric_data.fillna(self.median_values)
         self.min_values = filled_data.min(axis=0)
         self.max_values = filled_data.max(axis=0)
 
@@ -61,7 +64,7 @@ class DataPreprocessor:
             'max': self.max_values,
             'median': self.median_values
         })
-        params_df.to_csv(self.min_max_path, index=True, encoding='gbk')
+        params_df.to_csv(self.min_max_path, index=True, encoding='utf-8-sig')
         print(f"数据统计特征已保存至: {self.min_max_path}")
 
     def transform(self, data):
@@ -98,7 +101,7 @@ class DataPreprocessor:
             print(f"警告：未找到文件 {self.min_max_path}")
             return False
 
-        params_df = pd.read_csv(self.min_max_path, index_col=0, encoding='gbk')
+        params_df = pd.read_csv(self.min_max_path, index_col=0, encoding='utf-8-sig')
         self.min_values = params_df['min']
         self.max_values = params_df['max']
         self.median_values = params_df['median']
@@ -136,7 +139,7 @@ class MetaPenetrationDataset(Dataset):
         return self.features[idx], self.labels[idx], self.material_idxs[idx]
 
 
-def load_raw_csv(path, encoding='gbk'):
+def load_raw_csv(path, encoding='utf-8-sig'):
     """读取 CSV，处理可能的编码和数据类型问题"""
     if not os.path.exists(path):
         raise FileNotFoundError(f"文件不存在: {path}")
@@ -170,8 +173,12 @@ def preprocess_meta_pipeline(phys_path, real_path, feature_cols, label_col, mate
     # 4. 辅助函数：将 DataFrame 转换为 Tensor 元组 (Bundle)
     def df_to_bundle(df):
         feat_tensor = preprocessor.transform(df)
-        label_tensor = torch.tensor(df[label_col].values, dtype=torch.float).view(-1, 1)
-        meta_tensor = torch.tensor(df[material_id_col].values, dtype=torch.long)
+        # 确保标签为数值类型，无法转换的使用训练时的中位数填充
+        labels = pd.to_numeric(df[label_col], errors='coerce').fillna(preprocessor.median_values[label_col]).astype(float).values
+        label_tensor = torch.tensor(labels, dtype=torch.float).view(-1, 1)
+        # 确保 material id 为整数（无法转换的填 0）
+        meta_vals = pd.to_numeric(df[material_id_col], errors='coerce').fillna(0).astype(int).values
+        meta_tensor = torch.tensor(meta_vals, dtype=torch.long)
         return (feat_tensor, label_tensor, meta_tensor)
 
     # 5. 打包

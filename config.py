@@ -21,6 +21,7 @@ RANDOM_SEED = 2026
 
 # ===== 特征与标签 (必须与 CSV 表头一致) =====
 # 更新为 8 个物理特征列
+IMPACT_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
 META_PHYSICAL_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
 # 标签改为靶后速度
 LABEL_FEATURE = 'Vr'
@@ -31,7 +32,7 @@ MATERIAL_ID_FEATURE = 'material_id'
 LATENT_DIM = 10         # 随机噪声维度
 PHYSICAL_DIM = 8        # 物理工况维度 (d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta)
 META_DIM = 4            # 材料 Embedding 维度
-NUM_MATERIALS = 4       # 材料种类总数 (0:铝-93W, 1:铝-SS, 2:高碳钢, 3:Q235)
+NUM_MATERIALS = 10       # 材料种类总数 (0:铝-93W, 1:铝-SS, 2:高碳钢, 3:Q235)
 
 # ===== 物理约束参数 =====
 # 物理容忍度。0.1 代表允许物理公式有 10% 左右的偏差。

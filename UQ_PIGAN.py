@@ -7,11 +7,13 @@ import numpy as np
 import pandas as pd
 from torch.utils.data import Dataset, DataLoader
 
-from config import *
+
 import random
 from data_preprocessing import preprocess_meta_pipeline
+from data_preprocessing import DataPreprocessor
+from visualize import load_data
 from config import *
-
+META_PHYSICAL_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
 # 一键获取所有数据包
 combined_bundle, real_bundle, preprocessor = preprocess_meta_pipeline(
     phys_path=PHYSICS_DATA_PATH,
@@ -89,33 +91,64 @@ class MetaPenetrationDataset(Dataset):
 
 def load_and_normalize_data():#只调用一个文件
     print("=" * 50 + "\nLoading data...\n" + "=" * 50)
-    train_df, test_df = load_data(TRAIN_CSV_PATH, TEST_CSV_PATH)
+    # `visualize.load_data` 返回合并并清洗后的单个 DataFrame
+    full_df = load_data(TRAIN_CSV_PATH, TEST_CSV_PATH)
+    # 如果需要单独的 train/test，可从文件分别读取
+    train_df = pd.read_csv(TRAIN_CSV_PATH, encoding='utf-8-sig')
+    test_df = pd.read_csv(TEST_CSV_PATH, encoding='utf-8-sig')
     preprocessor = DataPreprocessor(min_max_path=MIN_MAX_PATH)
-    train_features, train_labels, test_features, test_labels = preprocessor.fit(train_df, test_df)
+    # 注意：DataPreprocessor.fit 只计算并保存归一化参数，不返回 tensors
+    preprocessor.fit(pd.concat([train_df, test_df], axis=0), META_PHYSICAL_FEATURES, LABEL_FEATURE)
+    # 转换为 tensors
+    train_features = preprocessor.transform(train_df)
+    train_labels = torch.tensor(pd.to_numeric(train_df[LABEL_FEATURE], errors='coerce').fillna(preprocessor.median_values[LABEL_FEATURE]).astype(float).values).view(-1,1)
+    test_features = preprocessor.transform(test_df)
+    test_labels = torch.tensor(pd.to_numeric(test_df[LABEL_FEATURE], errors='coerce').fillna(preprocessor.median_values[LABEL_FEATURE]).astype(float).values).view(-1,1)
     return train_features.numpy(), train_labels.numpy(), test_features.numpy(), test_labels.numpy(), preprocessor
 
 
 def load_dual_datasets_and_normalize():
-    # 1. 加载物理模型生成的合成数据 (4000条)
-    df_physics = pd.read_csv('WarmUpData_generate/multi_material_physics_dataset.csv')
+    """加载合成数据和实验数据，并将其打包成 (features, labels, material_ids) 的 Tensor 元组"""
+    print("=" * 50 + "\nLoading Meta-Datasets...\n" + "=" * 50)
     
-    # 2. 加载真实的实验数据 (较少)
-    df_real = pd.read_csv('train1/train_data1.csv') # 假设路径
-    
-    # 确保两者的列顺序一致 (d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta, material_id, Vr)
-    cols = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta', 'material_id', 'Vr']
-    df_physics = df_physics[cols]
-    df_real = df_real[cols]
-    
-    # 合并数据集用于前期训练
-    df_combined = pd.concat([df_physics, df_real], axis=0).sample(frac=1).reset_index(drop=True)
-    
-    # 使用 DataPreprocessor 进行归一化 (基于合并后的数据分布)
+    # 1. 读取 CSV
+    df_phys = pd.read_csv('WarmUpData_generate/multi_material_physics_dataset.csv', encoding='utf-8-sig')
+    df_real = pd.read_csv('train1/train_data1.csv', encoding='utf-8-sig')
+
+    # 2. 确定列名 (确保与 config.py 中的一致)
+    # 物理特征列: d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta
+    feat_cols = META_PHYSICAL_FEATURES 
+    label_col = 'Vr'
+    meta_col = 'material_id'
+
+    # 3. 初始化并拟合预处理器 (基于合并数据以确保尺度统一)
+    df_all = pd.concat([df_phys, df_real], axis=0)
     preprocessor = DataPreprocessor()
-    # 这里的 fit 逻辑需要适配你的新 8 维特征
-    # ... 
+    # 这里的 fit 需要处理特征列和标签列
+    preprocessor.fit(df_all, feat_cols, label_col)
+
+    # 4. 定义转换函数：将 DF 转换为 (Tensor, Tensor, Tensor)
+    def create_bundle(df):
+        # 物理特征 -> 归一化 Tensor [N, 8]
+        feat_tensor = preprocessor.transform(df)
+        # 标签 -> Tensor [N, 1] (转换为数值类型，无法转换的用中位数填充)
+        label_values = pd.to_numeric(df[label_col], errors='coerce').fillna(preprocessor.median_values[label_col]).astype(float).values
+        label_tensor = torch.tensor(label_values, dtype=torch.float).view(-1, 1)
+        # 材料ID -> Tensor [N] (注意是 Long 类型，用于 Embedding)
+        meta_values = pd.to_numeric(df[meta_col], errors='coerce').fillna(0).astype(int).values
+        meta_tensor = torch.tensor(meta_values, dtype=torch.long)
+        return (feat_tensor, label_tensor, meta_tensor)
+
+    # 5. 准备 Bundle
+    # 混合数据包 (用于 Warm-up)
+    df_combined = pd.concat([df_phys, df_real], axis=0).sample(frac=1).reset_index(drop=True)
+    combined_bundle = create_bundle(df_combined)
     
-    return df_combined, df_real, preprocessor
+    # 纯实验数据包 (用于 Fine-tune)
+    real_bundle = create_bundle(df_real)
+
+    # 返回三个对象：混合包(3个tensor), 实验包(3个tensor), 预处理器
+    return combined_bundle, real_bundle, preprocessor
 
 
 class Generator(nn.Module):
@@ -241,9 +274,10 @@ def train_meta_pigan(combined_bundle, real_data_bundle, preprocessor):
     loader_real = DataLoader(dataset_real, batch_size=min(len(feat_r), BATCH_SIZE), shuffle=True)
 
     # 2. 初始化 Meta 模型 (Physical_dim=8, Meta_Dim=4, num_materials=4)
-    # num_materials 根据你之前的定义设定为 4
-    G = Generator(LATENT_DIM, 8, 4, 4, GENERATOR_HIDDEN_DIMS).to(device)
-    D = Discriminator(8, 4, 4, DISCRIMINATOR_HIDDEN_DIMS).to(device)
+    num_mat = NUM_MATERIALS # 引用 config 中的变量
+    
+    G = Generator(LATENT_DIM, 8, 4, num_mat, GENERATOR_HIDDEN_DIMS).to(device)
+    D = Discriminator(8, 4, num_mat, DISCRIMINATOR_HIDDEN_DIMS).to(device)
 
     # 3. 优化器与调度器
     optimizer_G = optim.Adam(G.parameters(), lr=LEARNING_RATE_G, betas=(0.5, 0.999))
@@ -344,12 +378,12 @@ def generate_data(G, num_samples, preprocessor, target_material_idx=0):
     device = torch.device(DEVICE if torch.cuda.is_available() else 'cpu')
     G.eval()
 
-    train_df, _ = load_data(TRAIN_CSV_PATH, TEST_CSV_PATH)
+    train_df = load_data(TRAIN_CSV_PATH, TEST_CSV_PATH)
     train_df_filtered = train_df[train_df['Vi'] < 1500]
 
     sampled_conditions = train_df_filtered[META_PHYSICAL_FEATURES].sample(n=num_samples, replace=True).values
     normalized_conditions = np.zeros_like(sampled_conditions)
-    for i, fname in enumerate(IMPACT_FEATURES):
+    for i, fname in enumerate(META_PHYSICAL_FEATURES):
         min_val, max_val = preprocessor.min_values[fname], preprocessor.max_values[fname]
         normalized_conditions[:, i] = (sampled_conditions[:, i] - min_val) / (max_val - min_val)
 
@@ -365,13 +399,15 @@ def generate_data(G, num_samples, preprocessor, target_material_idx=0):
             generated_data.append(batch_data)
 
     generated_data = np.vstack(generated_data)
-    df = pd.DataFrame(generated_data, columns=IMPACT_FEATURES + [LABEL_FEATURE])
-    df = df[df['侵彻速度'] < 1500]
 
-    output_path = os.path.join(OUTPUT_DIR, 'uqpigan_generated_data.csv')
-    df.to_csv(output_path, index=False, encoding='gbk')
+    df_result = pd.DataFrame(generated_data, columns=META_PHYSICAL_FEATURES + ['Vr'])
+    df_result['material_id'] = target_material_idx
+
+    output_path = os.path.join(OUTPUT_DIR, f'meta_gen_material_{target_material_idx}.csv')
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    df_result.to_csv(output_path, index=False, encoding='utf-8-sig')
     print(f"Generated data saved to: {output_path}")
-    return df
+    return df_result
 
 
 def main():
