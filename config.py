@@ -8,7 +8,7 @@ Meta-PIGAN 配置文件 - 适配 93W 多材料侵彻任务
 PHYSICS_DATA_PATH = './WarmUpData_generate/multi_material_physics_dataset.csv'
 # 真实实验数据 (用于 Fine-tune)
 TRAIN_CSV_PATH = './train1/train_data1.csv'
-TEST_CSV_PATH = './train1/test_data1.csv'
+TEST_CSV_PATH = './train1/multi_material_physics_dataset.csv'
 MIN_MAX_PATH = 'min_max_values.csv'
 
 # ===== 输出路径 =====
@@ -46,7 +46,7 @@ DISCRIMINATOR_HIDDEN_DIMS = [128, 256, 128, 64]
 # ===== 训练超参数 =====
 WARMUP_EPOCHS = 3000    # 第一阶段：混合数据训练
 FINE_TUNE_EPOCHS = 2000 # 第二阶段：纯实验数据训练
-BATCH_SIZE = 64
+BATCH_SIZE = 32
 LEARNING_RATE_G = 3e-4
 LEARNING_RATE_D = 1e-4  # 判别器通常稍微慢一点，防止太快击败生成器
 

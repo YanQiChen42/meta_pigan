@@ -369,6 +369,7 @@ def train_meta_pigan(combined_bundle, real_data_bundle, preprocessor):
 
     # 保存模型
     torch.save(G.state_dict(), os.path.join(MODEL_OUTPUT_DIR, 'meta_pigan_g.pth'))
+    torch.save(D.state_dict(), os.path.join(MODEL_OUTPUT_DIR, 'meta_pigan_d.pth'))
     return G, D
 
 

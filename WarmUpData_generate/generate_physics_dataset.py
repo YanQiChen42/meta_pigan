@@ -46,10 +46,10 @@ def generate_dataset(num_samples_per_task=800, seed=42):
     rho_t_hcs, Y_t_hcs = 7850.0, 850e6
     for _ in range(num_samples_per_task):
         d, h, Vi, theta = rng.uniform(*d_range), rng.uniform(*h_range), rng.uniform(*Vi_range), rng.uniform(*theta_range)
-        Vr = shijie_model(d, h, Vi, rho_t=rho_t_hcs, rho_p=rho_p_93w, tau0=450e6, n=0.12)
+        # 修正：加上解包符号 _, 
+        _, Vr = shijie_model(d, h, Vi, rho_t=rho_t_hcs, rho_p=rho_p_93w, tau0=450e6, n=0.12)
         data_rows.append({'d': d, 'h': h, 'Vi': Vi, 'rho_t': rho_t_hcs, 'Y_t': Y_t_hcs, 
                           'rho_p': rho_p_93w, 'Y_p': Y_p_93w, 'theta': theta, 'material_id': 2, 'Vr': Vr})
-
     # --- 任务 3: 93W 钨合金球 -> Q235 钢板 (谢张检模型) ---
     rho_t_q235, Y_t_q235 = 7850.0, 235e6
     for _ in range(num_samples_per_task):
