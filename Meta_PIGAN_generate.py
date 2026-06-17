@@ -32,7 +32,7 @@ class Generator(nn.Module):
             input_dim = hidden_dim
             
         layers.append(nn.Linear(input_dim, 1))
-        self.model = nn.Sequential(*layers)
+        self.model = nn.Sequential(*layers) *1000
 
     def forward(self, noise, physical_condition, material_idx):
         meta_feat = self.material_embedding(material_idx)

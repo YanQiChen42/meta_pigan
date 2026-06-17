@@ -15,7 +15,7 @@ from visualize import load_data
 from config import *
 
 # 定义双阶段 Epoch (例如前 3000 轮混合，后 2000 轮微调)
-WARMUP_EPOCHS = 300 
+WARMUP_EPOCHS = 300
 TOTAL_EPOCHS = 500
 META_PHYSICAL_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
 # 一键获取所有数据包
@@ -74,7 +74,8 @@ def compute_physics_consistency_meta(data_tensor, label_vr, material_idxs, prepr
     for i in range(batch_size):
         params = real_features[i]
         # 强制调用修改后的单物理模型
-        vr_theoretical = call_specific_physics_model(0, *params) 
+        vr_theoretical = call_specific_physics_model(0, *params) # 调用单物理模型
+
         
         # 计算相对误差
         # 如果理论值和生成值都是0，说明物理一致
@@ -129,7 +130,7 @@ def load_dual_datasets_and_normalize():
     
     # 1. 读取 CSV
     df_phys = pd.read_csv('WarmUpData_generate/multi_material_physics_dataset.csv', encoding='utf-8-sig')
-    df_real = pd.read_csv('train1/train_data1.csv', encoding='utf-8-sig')
+    df_real = pd.read_csv('WarmUpData_generate/multi_material_physics_dataset.csv', encoding='utf-8-sig')
 
     # 2. 确定列名 (确保与 config.py 中的一致)
     # 物理特征列: d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta
@@ -168,7 +169,7 @@ def load_dual_datasets_and_normalize():
 
 
 class Generator(nn.Module):
-    def __init__(self, latent_dim, Physical_dim, Meta_Dim, num_materials, hidden_dims, output_scale=1.0):
+    def __init__(self, latent_dim, Physical_dim, Meta_Dim, num_materials, hidden_dims, output_scale=1000):
         """
         Args:
             latent_dim: 随机噪声维度 (10)
@@ -198,7 +199,7 @@ class Generator(nn.Module):
             input_dim = hidden_dim
             
         layers.append(nn.Linear(input_dim, 1))
-        layers.append(nn.ReLU()) # 强制使输出 Vr >= 0
+        layers.append(nn.Softplus()) # 强制使输出 Vr >= 0
         self.model = nn.Sequential(*layers)
 
     def forward(self, noise, physical_condition, material_idx):
@@ -214,7 +215,7 @@ class Generator(nn.Module):
         # 3. 三者拼接: 噪声 + 物理工况 + 元特征
         x = torch.cat([noise, physical_condition, meta_feat], dim=1) 
         
-        return self.model(x) * self.output_scale
+        return self.model(x) * 3000
 
 
 class Discriminator(nn.Module):
@@ -362,12 +363,12 @@ def train_meta_pigan(combined_bundle, real_data_bundle, preprocessor):
             d_fake_output_for_g = D(real_phys_cond, fake_vr, fake_physics_scores, m_idx)
             
             g_adv_loss = criterion(d_fake_output_for_g, real_label_smooth) # 对抗损失
-            # 分布匹配损失 (保持生成数据在实验值分布内)
+            # 分布匹配损失 (保持生成数据在实验值分布内)，用 L1 并降低权重以避免模式崩塌
             g_dist_loss = torch.abs(fake_vr.mean() - target_mean) + torch.abs(fake_vr.std() - target_std)
-            
-            # 物理分越高（越接近1），loss越小
+
+            # 物理分越高（越接近1），loss越小 —— 给物理奖励一个正权重以引导生成器
             g_physics_reward_loss = torch.mean(1.0 - fake_physics_scores)
-            g_loss = g_adv_loss +  0.5 * g_dist_loss + 1.0 * g_physics_reward_loss
+            g_loss = 0.7 * g_adv_loss + 10.0 * g_dist_loss + 1.0 * g_physics_reward_loss
             g_loss.backward()
             optimizer_G.step()
 
@@ -379,7 +380,7 @@ def train_meta_pigan(combined_bundle, real_data_bundle, preprocessor):
         scheduler_D.step()
 
         # 日志记录 (略)
-        if epoch % 100 == 0 or epoch == 1:
+        if epoch % 10 == 0 or epoch == 1:
             print(f"Epoch [{epoch}/{TOTAL_EPOCHS}] Stage: {stage_tag} | D Loss: {np.mean(d_losses):.4f} | "
                   f"G Loss: {np.mean(g_losses):.4f} | Eta_fake: {np.mean(avg_fake_physics):.3f}")
 
@@ -440,9 +441,32 @@ def main():
     generate_data(G, 500, preprocessor, target_material_idx=2)
     print("\nAll tasks completed!")
 
-
+# d,h,Vi,rho_t,Y_t,rho_p,Y_p,theta,material_id,Vr
 if __name__ == "__main__":
-    test_vr = call_specific_physics_model(2, 0.01, 0.005, 800, 7850, 450e6, 17700, 1100e6, 0)
+    rho_t_steel = 7850.0          # 靶板密度 (kg/m^3)
+    E_steel = 97.203 * 1e9        # 杨氏模量 (97.203 GPa -> Pa)
+    Y_t_steel = 1516.5 * 1e6      # 极限强度 (1516.5 MPa -> Pa)，对应公式中的 sig_st
+
+    # 2. 弹丸参数 (93W 钨合金)
+    rho_p_93w = 17700.0           # 密度 (kg/m^3)
+    Y_p_93w = 1100.0 * 1e6        # 屈服强度 (1100 MPa -> Pa)，对应公式中的 sig_sp
+
+    # 3. 设定一个典型的试验工况 (例如：11mm钨球 侵彻 12mm靶板)
+    d_test = 0.008                # 弹径 8mm
+    h_test = 0.0082                # 靶厚 8mm
+    Vi_test = 680               # 入射速度 800m/s
+    theta_test = 20.0              # 入射角度 20°
+    test_vr = call_specific_physics_model(
+    material_idx=2,           # ID 2 指向张健公式
+    d=d_test, 
+    h=h_test, 
+    Vi=Vi_test, 
+    rho_t=rho_t_steel, 
+    Y_t=Y_t_steel,            # 传入极限强度
+    rho_p=rho_p_93w, 
+    Y_p=Y_p_93w, 
+    theta=theta_test
+)
     print(f"张健公式测试输出: {test_vr} m/s") # 应该输出一个 0~800 之间的数
     main()
 

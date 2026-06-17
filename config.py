@@ -7,8 +7,8 @@ Meta-PIGAN 配置文件 - 适配 93W 多材料侵彻任务
 # 物理合成数据 (用于 Warm-up)
 PHYSICS_DATA_PATH = './WarmUpData_generate/multi_material_physics_dataset.csv'
 # 真实实验数据 (用于 Fine-tune)
-TRAIN_CSV_PATH = './train1/train_data1.csv'
-TEST_CSV_PATH = './train1/multi_material_physics_dataset.csv'
+TRAIN_CSV_PATH = './WarmUpData_generate/multi_material_physics_dataset.csv'
+TEST_CSV_PATH =  './WarmUpData_generate/multi_material_physics_dataset.csv'
 MIN_MAX_PATH = 'min_max_values.csv'
 
 # ===== 输出路径 =====
@@ -29,7 +29,7 @@ LABEL_FEATURE = 'Vr'
 MATERIAL_ID_FEATURE = 'material_id'
 
 # ===== 模型维度定义 (关键) =====
-LATENT_DIM = 10         # 随机噪声维度
+LATENT_DIM = 1         # 随机噪声维度
 PHYSICAL_DIM = 8        # 物理工况维度 (d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta)
 META_DIM = 4            # 材料 Embedding 维度
 NUM_MATERIALS = 10       # 材料种类总数 (0:铝-93W, 1:铝-SS, 2:高碳钢, 3:Q235)
@@ -37,7 +37,7 @@ NUM_MATERIALS = 10       # 材料种类总数 (0:铝-93W, 1:铝-SS, 2:高碳钢,
 # ===== 物理约束参数 =====
 # 物理容忍度。0.1 代表允许物理公式有 10% 左右的偏差。
 # 越小模型越死板地遵守公式，越大模型越灵活地拟合实验。
-KAPPA_PHYSICS = 0.1 
+KAPPA_PHYSICS = 1 
 
 # ===== 网络结构 =====
 GENERATOR_HIDDEN_DIMS = [128, 256, 128, 64]
@@ -55,3 +55,4 @@ DEVICE = 'cuda' # 或 'cpu'
 
 # ===== 生成参数 =====
 NUM_GENERATE_SAMPLES = 500
+output_scale = 1000

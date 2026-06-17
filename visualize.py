@@ -39,8 +39,31 @@ def load_data(train_path='./train1/train_data1.csv', test_path='./train1/test_da
     train_data = pd.read_csv(train_path, encoding='gbk', sep=delimiter)
     test_data = pd.read_csv(test_path, encoding='gbk', sep=delimiter)
 
-    train_data.columns = train_data.columns.str.strip()
-    test_data.columns = test_data.columns.str.strip()
+    # Clean column names: strip whitespace and remove BOM/odd characters
+    def clean_cols(cols):
+        new = []
+        for c in cols:
+            if isinstance(c, str):
+                s = c.strip()
+                # remove common BOM and invisible chars
+                s = s.lstrip('\ufeff').replace('\ufeff', '')
+                new.append(s)
+            else:
+                new.append(c)
+        return new
+
+    train_data.columns = clean_cols(train_data.columns)
+    test_data.columns = clean_cols(test_data.columns)
+
+    # If expected short name 'd' is missing but first column exists, assume it's the diameter column
+    if 'd' not in train_data.columns and len(train_data.columns) > 0:
+        cols = list(train_data.columns)
+        cols[0] = 'd'
+        train_data.columns = cols
+    if 'd' not in test_data.columns and len(test_data.columns) > 0:
+        cols = list(test_data.columns)
+        cols[0] = 'd'
+        test_data.columns = cols
 
     full_data = pd.concat([train_data, test_data], ignore_index=True)
     full_data = full_data.dropna()
