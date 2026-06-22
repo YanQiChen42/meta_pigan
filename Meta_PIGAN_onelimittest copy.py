@@ -379,7 +379,7 @@ def train_meta_pigan(combined_bundle, real_data_bundle, preprocessor):
             g_dist_loss = torch.abs(fake_vr.mean() - target_mean) + torch.abs(fake_vr.std() - target_std)
 
             # 3. 物理一致性惩罚：偏离物理公式越多，惩罚越大
-            g_physics_reward_loss = torch.mean(1.0 - fake_physics_scores)
+           # g_physics_reward_loss = torch.mean(1.0 - fake_physics_scores)
 
             # 4. 有监督损失 (Supervised Loss)：强制生成值拟合当前工况对应的实验标签
             g_supervised_loss = criterion_mse(fake_vr, real_vr)
@@ -388,7 +388,7 @@ def train_meta_pigan(combined_bundle, real_data_bundle, preprocessor):
             # 权重分配逻辑：Supervised(核心拟合) > Physics(规律正则) > Adv(细节逼真) > Dist(全局统计)
             g_loss = (0.5 * g_adv_loss + 
                       1.0 * g_dist_loss + 
-                      10.0 * g_physics_reward_loss + 
+                      #10.0 * g_physics_reward_loss + 
                       100.0 * g_supervised_loss) # 给予标签损失最高权重，确保 R2 提升
 
             g_loss.backward()
