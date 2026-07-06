@@ -21,14 +21,14 @@ np.random.seed(SEED)
 torch.manual_seed(SEED)
 
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
-TOTAL_EPOCHS = 400
-BATCH_SIZE = 128
+TOTAL_EPOCHS = 4000
+BATCH_SIZE = 1024*2
 LATENT_DIM = 10          # 噪声维度
 META_EMBED_DIM = 4       # 元特征映射后的连续向量维度
 NUM_MATERIALS = 5        # 材料种类总数 (0~4)
 
 LEARNING_RATE_G = 1e-3
-LEARNING_RATE_D = 2e-4
+LEARNING_RATE_D = 4e-4
 LAMBDA_PHYSICS = 2.0     # 物理约束损失权重系数
 OUTPUT_DIR = 'GeneratedData'
 MODEL_OUTPUT_DIR = 'SavedModels'
@@ -154,7 +154,7 @@ class PenetrationDataset(Dataset):
         return self.features[idx], self.labels[idx], self.material_idxs[idx]
 
 
-def generate_dataset_file(num_per_material=500):
+def generate_dataset_file(num_per_material=50000):
     rng = np.random.default_rng(SEED)
     materials = [
         ('22SiMn2TiB', 7780.0, 1540.9e6, 0),
@@ -366,10 +366,13 @@ def generate_data(G, num_samples, preprocessor, raw_df, target_material_idx=2):
     sampled_conditions[:, 3] = target_meta_data['rho_t']
     sampled_conditions[:, 4] = target_meta_data['Y_t']
 
-    normalized_conditions = np.zeros_like(sampled_conditions)
-    for i, fname in enumerate(PHYSICAL_FEATURES):
-        min_val, max_val = preprocessor.min_values[fname], preprocessor.max_values[fname]
-        normalized_conditions[:, i] = (sampled_conditions[:, i] - min_val) / (max_val - min_val)
+    # normalized_conditions = np.zeros_like(sampled_conditions)
+    # for i, fname in enumerate(PHYSICAL_FEATURES):
+    #     min_val, max_val = preprocessor.min_values[fname], preprocessor.max_values[fname]
+    #     normalized_conditions[:, i] = (sampled_conditions[:, i] - min_val) / (max_val - min_val)
+# 使用安全的预处理器进行转换，规避除以零导致的 NaN
+    df_temp = pd.DataFrame(sampled_conditions, columns=PHYSICAL_FEATURES)
+    normalized_conditions = preprocessor.transform(df_temp).numpy()
 
     generated_data = []
     with torch.no_grad():
@@ -586,66 +589,141 @@ def plot_error_distribution_with_cdf(real_values, predicted_values, save_path="e
         pass
 
 
-def plot_ballistic_curve_comparison(G, preprocessor, target_material_idx=2, save_path="ballistic_limit_curve.png"):
+# def plot_ballistic_curve_comparison(G, preprocessor, target_material_idx=2, save_path="ballistic_limit_curve.png"):
+#     """
+#     固定其他几何参数，绘制特定材料下的 Vi - Vr 经典物理弹道极限曲线与 CGAN 预测散点的对比图 (安全归一化版本)
+#     """
+#     device = torch.device(DEVICE)
+#     G.eval()
+    
+#     materials_db = {
+#         0: ('22SiMn2TiB', 7780.0, 1540.9e6),
+#         1: ('Q345E',      7850.0, 518.0e6),
+#         2: ('Q235A',      7850.0, 451.7e6),
+#         3: ('2A12',       2785.0, 465.0e6),
+#         4: ('2pi_Armor',  7850.0, 1650.0e6)
+#     }
+    
+#     mat_name, rt, st = materials_db[target_material_idx]
+#     vi_range = np.linspace(200.0, 1800.0, 200)
+    
+#     # 1. 产生真实的解析物理曲线
+#     theoretical_vrs = []
+#     for vi in vi_range:
+#         _, vr = calculate_xie_zhangjian_universal(0.008, 0.008, 0.0, vi, mat_name, rt, st)
+#         theoretical_vrs.append(vr)
+        
+#     # 2. 产生待预测工况矩阵
+#     conditions_matrix = np.zeros((200, len(PHYSICAL_FEATURES)))
+#     conditions_matrix[:, 0] = 0.008  # d
+#     conditions_matrix[:, 1] = 0.008  # h
+#     conditions_matrix[:, 2] = vi_range # Vi
+#     conditions_matrix[:, 3] = rt     # rho_t
+#     conditions_matrix[:, 4] = st     # Y_t
+#     conditions_matrix[:, 5] = 17700.0# rho_p
+#     conditions_matrix[:, 6] = 955e6  # Y_p
+#     conditions_matrix[:, 7] = 0.0    # theta
+    
+#     # 【核心修复】：转换为 DataFrame 并利用预处理器进行安全归一化，防止分母为 0 产生 NaN
+#     df_temp = pd.DataFrame(conditions_matrix, columns=PHYSICAL_FEATURES)
+#     normalized_conditions = preprocessor.transform(df_temp)
+        
+#     with torch.no_grad():
+#         batch_conditions = normalized_conditions.to(device)
+#         noise = torch.randn(batch_conditions.size(0), LATENT_DIM, device=device)
+#         predicted_vrs = G(noise, batch_conditions).cpu().numpy().flatten()
+        
+#     # 绘图
+#     plt.figure(figsize=(6, 5), dpi=300)
+#     plt.plot(vi_range, theoretical_vrs, color='#E53935', linestyle='-', linewidth=2, label='Analytical Physics Curve', zorder=2)
+#     plt.scatter(vi_range, predicted_vrs, color='#1E88E5', marker='o', alpha=0.6, s=15, label='CGAN Generated Data', zorder=1)
+    
+#     plt.xlabel('Incident Velocity $V_i$ (m/s)', fontsize=11, fontweight='bold')
+#     plt.ylabel('Residual Velocity $V_r$ (m/s)', fontsize=11, fontweight='bold')
+#     plt.title(f"Ballistic Performance Curve comparison ({mat_name})", fontsize=12, pad=12)
+#     plt.grid(True, linestyle=':', alpha=0.5)
+#     plt.legend(fontsize=9, loc='upper left')
+#     plt.tight_layout()
+#     plt.savefig(save_path, bbox_inches='tight')
+#     print(f"弹道极限性能对比曲线图已保存至: {save_path}")
+#     try:
+#         plt.show()
+#     except Exception:
+#         pass
+def plot_ballistic_curve_comparison(G, preprocessor, target_material_idxs=[0, 1, 2, 3, 4], save_path="ballistic_limit_curve_multi.png"):
     """
-    固定其他几何参数，绘制特定材料下的 Vi - Vr 经典物理弹道极限曲线与 CGAN 预测散点的对比图 (对标 Thompson 2022 Fig. 7)
+    固定其他几何参数，在同一张图内绘制多个材料下的 Vi - Vr 经典物理弹道极限曲线与 CGAN 预测散点的对比图 (多材料安全归一化版本)
     """
     device = torch.device(DEVICE)
     G.eval()
     
-    # 模拟在特定厚度和倾角下的连续入射速度 Vi
-    # 设定标准测试工况: d=8mm, h=8mm, theta=0, 并基于选定材料特性
+    # 学术期刊规范：为每种材料配置统一的物理参数、主色调与散点标记
     materials_db = {
-        0: ('22SiMn2TiB', 7780.0, 1540.9e6),
-        1: ('Q345E',      7850.0, 518.0e6),
-        2: ('Q235A',      7850.0, 451.7e6),
-        3: ('2A12',       2785.0, 465.0e6),
-        4: ('2pi_Armor',  7850.0, 1650.0e6)
+        0: ('22SiMn2TiB', 7780.0, 1540.9e6, '#D32F2F', 'o'),  # 红色圆形
+        1: ('Q345E',      7850.0, 518.0e6,  '#1976D2', 's'),  # 蓝色方形
+        2: ('Q235A',      7850.0, 451.7e6,  '#388E3C', '^'),  # 绿色三角
+        3: ('2A12',       2785.0, 465.0e6,  '#F57C00', 'D'),  # 橙色菱形
+        4: ('2pi_Armor',  7850.0, 1650.0e6, '#7B1FA2', 'v')   # 紫色倒三角
     }
     
-    mat_name, rt, st = materials_db[target_material_idx]
     vi_range = np.linspace(200.0, 1800.0, 200)
     
-    # 1. 产生真实的解析物理曲线
-    theoretical_vrs = []
-    for vi in vi_range:
-        _, vr = calculate_xie_zhangjian_universal(0.008, 0.008, 0.0, vi, mat_name, rt, st)
-        theoretical_vrs.append(vr)
-        
-    # 2. 调用 CGAN 生成对应的预测散点
-    conditions_matrix = np.zeros((200, len(PHYSICAL_FEATURES)))
-    conditions_matrix[:, 0] = 0.008  # d
-    conditions_matrix[:, 1] = 0.008  # h
-    conditions_matrix[:, 2] = vi_range # Vi
-    conditions_matrix[:, 3] = rt     # rho_t
-    conditions_matrix[:, 4] = st     # Y_t
-    conditions_matrix[:, 5] = 17700.0# rho_p
-    conditions_matrix[:, 6] = 955e6  # Y_p
-    conditions_matrix[:, 7] = 0.0    # theta
+    plt.rcParams['font.family'] = 'serif'
+    plt.rcParams['xtick.direction'] = 'in'
+    plt.rcParams['ytick.direction'] = 'in'
     
-    normalized_conditions = np.zeros_like(conditions_matrix)
-    for i, fname in enumerate(PHYSICAL_FEATURES):
-        min_val, max_val = preprocessor.min_values[fname], preprocessor.max_values[fname]
-        normalized_conditions[:, i] = (conditions_matrix[:, i] - min_val) / (max_val - min_val)
-        
-    with torch.no_grad():
-        batch_conditions = torch.FloatTensor(normalized_conditions).to(device)
-        noise = torch.randn(batch_conditions.size(0), LATENT_DIM, device=device)
-        predicted_vrs = G(noise, batch_conditions).cpu().numpy().flatten()
-        
-    # 开始绘图
-    plt.figure(figsize=(6, 5), dpi=300)
-    plt.plot(vi_range, theoretical_vrs, color='#E53935', linestyle='-', linewidth=2, label='Analytical Physics Curve', zorder=2)
-    plt.scatter(vi_range, predicted_vrs, color='#1E88E5', marker='o', alpha=0.6, s=15, label='CGAN Generated Data', zorder=1)
+    fig, ax = plt.subplots(figsize=(7, 5.5), dpi=300)
     
-    plt.xlabel('Incident Velocity $V_i$ (m/s)', fontsize=11, fontweight='bold')
-    plt.ylabel('Residual Velocity $V_r$ (m/s)', fontsize=11, fontweight='bold')
-    plt.title(f"Ballistic Performance Curve comparison ({mat_name})", fontsize=12, pad=12)
-    plt.grid(True, linestyle=':', alpha=0.5)
-    plt.legend(fontsize=9, loc='upper left')
+    # 循环遍历并绘制选定的每种材料
+    for idx in target_material_idxs:
+        if idx not in materials_db:
+            continue
+        mat_name, rt, st, color, marker = materials_db[idx]
+        
+        # 1. 产生真实的解析物理曲线
+        theoretical_vrs = []
+        for vi in vi_range:
+            _, vr = calculate_xie_zhangjian_universal(0.008, 0.008, 0.0, vi, mat_name, rt, st)
+            theoretical_vrs.append(vr)
+            
+        # 2. 产生待预测工况矩阵
+        conditions_matrix = np.zeros((200, len(PHYSICAL_FEATURES)))
+        conditions_matrix[:, 0] = 0.008  # d
+        conditions_matrix[:, 1] = 0.008  # h
+        conditions_matrix[:, 2] = vi_range # Vi
+        conditions_matrix[:, 3] = rt     # rho_t
+        conditions_matrix[:, 4] = st     # Y_t
+        conditions_matrix[:, 5] = 17700.0# rho_p
+        conditions_matrix[:, 6] = 955e6  # Y_p
+        conditions_matrix[:, 7] = 0.0    # theta
+        
+        # 安全归一化，规避除以零导致的 NaN
+        df_temp = pd.DataFrame(conditions_matrix, columns=PHYSICAL_FEATURES)
+        normalized_conditions = preprocessor.transform(df_temp)
+            
+        with torch.no_grad():
+            batch_conditions = normalized_conditions.to(device)
+            noise = torch.randn(batch_conditions.size(0), LATENT_DIM, device=device)
+            predicted_vrs = G(noise, batch_conditions).cpu().numpy().flatten()
+            
+        # 绘制理论物理曲线（实线）
+        ax.plot(vi_range, theoretical_vrs, color=color, linestyle='-', linewidth=1.5, 
+                label=f'{mat_name} (Analytical)', zorder=2)
+        # 绘制 CGAN 预测散点（轻微半透明，避免多层重叠遮挡）
+        ax.scatter(vi_range, predicted_vrs, color=color, marker=marker, alpha=0.5, s=12, 
+                   edgecolors='none', label=f'{mat_name} (CGAN)', zorder=1)
+        
+    ax.set_xlabel('Incident Velocity $V_i$ (m/s)', fontsize=11, fontweight='bold')
+    ax.set_ylabel('Residual Velocity $V_r$ (m/s)', fontsize=11, fontweight='bold')
+    ax.set_title("Multi-Material Ballistic Limit Curves Comparison", fontsize=12, pad=12)
+    ax.grid(True, linestyle=':', alpha=0.5)
+    
+    # 采用双列图例，使整体布局更加紧凑整齐
+    ax.legend(fontsize=8, loc='upper left', frameon=True, facecolor='white', edgecolor='#e0e0e0', ncol=2)
     plt.tight_layout()
+    
     plt.savefig(save_path, bbox_inches='tight')
-    print(f"弹道极限性能对比曲线图已保存至: {save_path}")
+    print(f"多材料弹道极限对比图已成功保存至: {save_path}")
     try:
         plt.show()
     except Exception:
@@ -739,7 +817,7 @@ def evaluate_and_plot(G, test_loader, preprocessor, device):
     plot_error_distribution_with_cdf(all_reals, all_preds)
     
     # 3. 绘制经典 Vi-Vr 极限对比曲线 (新增)
-    plot_ballistic_curve_comparison(G, preprocessor, target_material_idx=2)
+    plot_ballistic_curve_comparison(G, preprocessor, target_material_idxs=[0, 2, 3])
 # =====================================================================
 # 7. 主程序运行入口 (Main Pipeline)
 # =====================================================================
