@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from torch.utils.data import Dataset, DataLoader
-
+import pickle
+from sklearn.model_selection import train_test_split
 # =====================================================================
 # 1. 参数配置 (Configuration)
 # =====================================================================
@@ -22,7 +23,7 @@ torch.manual_seed(SEED)
 
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 TOTAL_EPOCHS = 4000
-BATCH_SIZE = 1024*2
+BATCH_SIZE = 1024*6
 LATENT_DIM = 10          # 噪声维度
 META_EMBED_DIM = 4       # 元特征映射后的连续向量维度
 NUM_MATERIALS = 5        # 材料种类总数 (0~4)
@@ -31,7 +32,7 @@ LEARNING_RATE_G = 1e-3
 LEARNING_RATE_D = 4e-4
 LAMBDA_PHYSICS = 2.0     # 物理约束损失权重系数
 OUTPUT_DIR = 'GeneratedData'
-MODEL_OUTPUT_DIR = 'SavedModels'
+MODEL_OUTPUT_DIR = 'SavedModels//cpu1'
 
 PHYSICAL_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
 LABEL_FEATURE = 'Vr'
@@ -154,7 +155,7 @@ class PenetrationDataset(Dataset):
         return self.features[idx], self.labels[idx], self.material_idxs[idx]
 
 
-def generate_dataset_file(num_per_material=50000):
+def generate_dataset_file(num_per_material=500000):
     rng = np.random.default_rng(SEED)
     materials = [
         ('22SiMn2TiB', 7780.0, 1540.9e6, 0),
@@ -296,9 +297,11 @@ def train_meta_pi_cgan(feat_t, lab_t, meta_t, preprocessor):
     criterion_gan = nn.BCELoss()
     criterion_physics = nn.L1Loss()
 
+    history = []  # 【修复】：在这里初始化 history 列表
+
     print("=" * 50 + "\n开始 Meta PI-CGAN 协同训练...\n" + "=" * 50)
     for epoch in range(1, TOTAL_EPOCHS + 1):
-        d_losses, g_losses, physics_losses = [], [], []
+        d_losses, g_losses, physics_losses, g_adv_losses = [], [], [], []
 
         for real_phys_cond, real_vr, m_idx in loader:
             batch_sz = real_phys_cond.size(0)
@@ -343,13 +346,32 @@ def train_meta_pi_cgan(feat_t, lab_t, meta_t, preprocessor):
             d_losses.append(d_loss.item())
             g_losses.append(g_loss.item())
             physics_losses.append(g_phys_loss.item() * 3000.0)
+            g_adv_losses.append(g_adv_loss.item())
+
+        # 【修复】：移到单个 epoch 迭代结束处，且转换数值为浮点数，避免保存 Tensor 对象导致内存无法释放
+        history.append({
+            'epoch': epoch,
+            'd_loss': float(np.mean(d_losses)),
+            'g_loss': float(np.mean(g_losses)),
+            'g_adv_loss': float(np.mean(g_adv_losses)),
+            'physics_err': float(np.mean(physics_losses))
+        })
 
         if epoch % 20 == 0 or epoch == 1:
             print(f"Epoch [{epoch}/{TOTAL_EPOCHS}] | D Loss: {np.mean(d_losses):.4f} | "
                   f"G Loss: {np.mean(g_losses):.4f} | Physics Meta Error: {np.mean(physics_losses):.2f} m/s")
 
+    # 训练结束后保存为 csv 文件
     os.makedirs(MODEL_OUTPUT_DIR, exist_ok=True)
-    torch.save(G.state_dict(), os.path.join(MODEL_OUTPUT_DIR, 'meta_pi_cgan_g.pth'))
+    df_history = pd.DataFrame(history)
+    df_history.to_csv(os.path.join(MODEL_OUTPUT_DIR, 'training_history.csv'), index=False)
+    
+    torch.save(G.state_dict(), 
+               os.path.join(MODEL_OUTPUT_DIR, 'meta_pi_cgan_g.pth'))
+    torch.save(D.state_dict(),
+               os.path.join(MODEL_OUTPUT_DIR, 'meta_pi_cgan_d.pth'))
+    with open(os.path.join(MODEL_OUTPUT_DIR, 'preprocessor.pkl'), 'wb') as f:
+        pickle.dump(preprocessor, f)
     return G
 
 
@@ -504,7 +526,7 @@ def plot_real_vs_predicted(real_values, predicted_values, material_ids,
     ax.plot(lims, lims, color='#333333', linestyle='-', linewidth=1.2, label='Perfect Fit ($y=x$)', zorder=1)
     
     # 绘制 ±10% 误差边界虚线
-    ax.plot(lims, [l * 1.10 for l in lims], color='#78909C', linestyle='--', linewidth=1.0, label='$\pm$10% Error Bound', zorder=2)
+    ax.plot(lims, [l * 1.10 for l in lims], color='#78909C', linestyle='--', linewidth=1.0, label=r'$\pm$10% Error Bound', zorder=2)
     ax.plot(lims, [l * 0.90 for l in lims], color='#78909C', linestyle='--', linewidth=1.0, zorder=2)
     
     ax.set_xlim(lims)
@@ -659,11 +681,11 @@ def plot_ballistic_curve_comparison(G, preprocessor, target_material_idxs=[0, 1,
     
     # 学术期刊规范：为每种材料配置统一的物理参数、主色调与散点标记
     materials_db = {
-        0: ('22SiMn2TiB', 7780.0, 1540.9e6, '#D32F2F', 'o'),  # 红色圆形
-        1: ('Q345E',      7850.0, 518.0e6,  '#1976D2', 's'),  # 蓝色方形
-        2: ('Q235A',      7850.0, 451.7e6,  '#388E3C', '^'),  # 绿色三角
-        3: ('2A12',       2785.0, 465.0e6,  '#F57C00', 'D'),  # 橙色菱形
-        4: ('2pi_Armor',  7850.0, 1650.0e6, '#7B1FA2', 'v')   # 紫色倒三角
+        0: ('22SiMn2TiB', 7780.0, 1540.9e6, '#D32F2F', 'o'),  
+        1: ('Q345E',      7850.0, 518.0e6,  '#1976D2', 's'),  
+        2: ('Q235A',      7850.0, 451.7e6,  '#388E3C', '^'),  
+        3: ('2A12',       2785.0, 465.0e6,  '#F57C00', 'D'),  
+        4: ('2pi_Armor',  7850.0, 1650.0e6, '#7B1FA2', 'v')   
     }
     
     vi_range = np.linspace(200.0, 1800.0, 200)
@@ -827,7 +849,7 @@ if __name__ == "__main__":
     print(f"基础公式测试：理论计算残余速度 (Q235A): {test_vr:.2f} m/s")
 
     # Step 2: 采样数据生成与加载
-    raw_df = generate_dataset_file(1000)
+    raw_df = generate_dataset_file(10000)
     dataset_file = os.path.join(OUTPUT_DIR, 'ballistic_dataset.csv')
     feat_tensor, label_tensor, meta_tensor, preprocessor = load_and_normalize(dataset_file)
 
@@ -842,3 +864,5 @@ if __name__ == "__main__":
     # Step 5: 应用生成器生成指定材料特性的数据
     generate_data(G, 500, preprocessor, raw_df, target_material_idx=2)
     print("\n[Meta PI-CGAN] 所有模型训练及数据生成任务已顺利完成。")
+
+

@@ -1,0 +1,602 @@
+import os
+# [解决 OpenMP 冲突报错]
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+import time
+import random
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from torch.utils.data import Dataset, DataLoader
+
+# =====================================================================
+# 1. 参数配置 (Configuration)
+# =====================================================================
+SEED = 2026
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+TOTAL_EPOCHS = 4000
+BATCH_SIZE = 1024*2
+LATENT_DIM = 10          # 噪声维度
+NUM_MATERIALS = 5        # 材料种类总数 (0~4)
+
+LEARNING_RATE_G = 1e-3
+LEARNING_RATE_D = 4e-4
+OUTPUT_DIR = 'GeneratedData'
+MODEL_OUTPUT_DIR = 'SavedModels'
+
+PHYSICAL_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
+LABEL_FEATURE = 'Vr'
+
+# =====================================================================
+# 2. 核心通用物理模型 (Physical Equations)
+# =====================================================================
+def calculate_xie_zhangjian_universal(diameter, h, theta_deg, Vi, material_name, 
+                                     rho_t, sig_st, rho_p=17700.0, sig_sp=955e6):
+    """
+    基于张健公式的通用生成函数 (用于准备基础数据集)
+    """
+    d = max(float(diameter), 1e-7)
+    h_val = float(h)
+    theta_rad = np.radians(theta_deg)
+    
+    cos_val = np.cos(theta_rad)
+    sec_theta = 1.0 / cos_val if np.abs(cos_val) > 1e-4 else 1000.0
+    h_d_ratio = h_val / d
+
+    coeffs = {
+        '22SiMn2TiB': [1006.4354, 0.7594, 0.57954, -0.13900, 0.94092],
+        'Q345E':      [1043.1937, 0.74948, 0.60382, -0.16073, 0.96081],
+        'Q235A':      [1078.9612, 0.87047, 0.63779, -0.09968, 0.77184],
+        '2A12':       [1026.2234, 0.76218, 0.58868, -0.12750, 0.89527],
+        '2pi_Armor':  [1053.2306, 1.16890, 0.61260, 5.47e-05, 0.95967]
+    }
+    
+    a = coeffs.get(material_name, coeffs['Q235A'])
+    term_mat = ((rho_t / rho_p)**a[2]) * ((sig_st / sig_sp)**a[3])
+    v50 = a[0] * (h_d_ratio**a[1]) * term_mat * (sec_theta**a[4])
+
+    m_p = (np.pi * d**3 / 6.0) * rho_p
+    m_plug = (np.pi * d**2 / 4.0) * (h_val * sec_theta) * rho_t
+    mass_ratio = m_p / (m_p + m_plug)
+
+    if Vi > v50:
+        Vr = mass_ratio * np.sqrt(np.maximum(Vi**2 - v50**2, 0.0))
+    else:
+        Vr = 0.0
+
+    return float(v50), float(Vr)
+
+
+def call_specific_physics_model(material_idx, d, h, Vi, rho_t, Y_t, rho_p, Y_p, theta):
+    try:
+        id_to_name = {
+            0: '22SiMn2TiB',
+            1: 'Q345E',
+            2: 'Q235A',
+            3: '2A12',
+            4: '2pi_Armor'
+        }
+        material_name = id_to_name.get(int(material_idx), 'Q235A')
+        
+        _, Vr = calculate_xie_zhangjian_universal(
+            diameter=d, h=h, theta_deg=theta, Vi=Vi, 
+            material_name=material_name, rho_t=rho_t, sig_st=Y_t, 
+            rho_p=rho_p, sig_sp=Y_p
+        )
+    except Exception:
+        Vr = 0.0
+    return Vr
+
+# =====================================================================
+# 3. 数据集与预处理器 (Dataset & Pipeline)
+# =====================================================================
+class DataPreprocessor:
+    def __init__(self):
+        self.min_values = {}
+        self.max_values = {}
+        self.median_values = {}
+
+    def fit(self, df, feature_cols, label_col):
+        for col in feature_cols + [label_col]:
+            valid_series = pd.to_numeric(df[col], errors='coerce')
+            self.min_values[col] = float(valid_series.min())
+            self.max_values[col] = float(valid_series.max())
+            self.median_values[col] = float(valid_series.median())
+
+    def transform(self, df, feature_cols=PHYSICAL_FEATURES):
+        normalized = []
+        for col in feature_cols:
+            val = pd.to_numeric(df[col], errors='coerce').fillna(self.median_values[col]).values
+            denom = self.max_values[col] - self.min_values[col]
+            norm_col = (val - self.min_values[col]) / denom if denom != 0 else np.zeros_like(val)
+            normalized.append(norm_col)
+        return torch.FloatTensor(np.column_stack(normalized))
+
+
+class PenetrationDataset(Dataset):
+    def __init__(self, features, labels, material_idxs):
+        self.features = torch.FloatTensor(features)
+        self.labels = torch.FloatTensor(labels).view(-1, 1)
+        self.material_idxs = torch.LongTensor(material_idxs)
+        
+    def __len__(self):
+        return len(self.features)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.labels[idx], self.material_idxs[idx]
+
+
+def generate_dataset_file(num_per_material=50000):
+    rng = np.random.default_rng(SEED)
+    materials = [
+        ('22SiMn2TiB', 7780.0, 1540.9e6, 0),
+        ('Q345E',      7850.0, 518.0e6,  1),
+        ('Q235A',      7850.0, 451.7e6,  2),
+        ('2A12',       2785.0, 465.0e6,  3),
+        ('2pi_Armor',  7850.0, 1650.0e6, 4)
+    ]
+    data_rows = []
+    rho_p = 17700.0
+    sig_sp = 955e6
+
+    print(f"正在生成基础数据集 (共 {len(materials) * num_per_material} 条)...")
+    for mat_name, rt, st, mid in materials:
+        for _ in range(num_per_material):
+            d = rng.uniform(0.005, 0.012)
+            h = rng.uniform(0.002, 0.020)
+            theta = rng.uniform(0, 60.0)
+            vi = rng.uniform(400.0, 1800.0)
+
+            _, vr = calculate_xie_zhangjian_universal(d, h, theta, vi, mat_name, rt, st, rho_p, sig_sp)
+            data_rows.append({
+                'd': d, 'h': h, 'Vi': vi, 'theta': theta,
+                'material_name': mat_name, 'material_id': mid,
+                'rho_t': rt, 'Y_t': st, 'rho_p': rho_p, 'Y_p': sig_sp, 'Vr': vr
+            })
+
+    df = pd.DataFrame(data_rows)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    file_path = os.path.join(OUTPUT_DIR, 'ballistic_dataset.csv')
+    df.to_csv(file_path, index=False, encoding='utf-8-sig')
+    return df
+
+
+def load_and_normalize(dataset_path):
+    df = pd.read_csv(dataset_path, encoding='utf-8-sig').sample(frac=1, random_state=SEED).reset_index(drop=True)
+    preprocessor = DataPreprocessor()
+    preprocessor.fit(df, PHYSICAL_FEATURES, LABEL_FEATURE)
+
+    feat_tensor = preprocessor.transform(df)
+    label_values = pd.to_numeric(df[LABEL_FEATURE], errors='coerce').fillna(preprocessor.median_values[LABEL_FEATURE]).values
+    label_tensor = torch.tensor(label_values, dtype=torch.float).view(-1, 1)
+    meta_values = pd.to_numeric(df['material_id'], errors='coerce').fillna(0).astype(int).values
+    meta_tensor = torch.tensor(meta_values, dtype=torch.long)
+
+    return feat_tensor, label_tensor, meta_tensor, preprocessor
+
+# =====================================================================
+# 4. 传统条件生成对抗网络结构 (Traditional CGAN)
+# =====================================================================
+class Generator(nn.Module):
+    """
+    传统条件生成器：直接将高斯噪声与归一化物理特征拼接作为输入，拟合仿真映射
+    """
+    def __init__(self, latent_dim, physical_dim, hidden_dims=[128, 256], output_scale=3000):
+        super(Generator, self).__init__()
+        self.output_scale = output_scale
+        
+        layers = []
+        input_dim = latent_dim + physical_dim  # 拼接输入
+        
+        for hidden_dim in hidden_dims:
+            layers.extend([
+                nn.Linear(input_dim, hidden_dim),
+                nn.BatchNorm1d(hidden_dim),
+                nn.ReLU(),
+            ])
+            input_dim = hidden_dim
+            
+        layers.append(nn.Linear(input_dim, 1))
+        layers.append(nn.Softplus())
+        self.model = nn.Sequential(*layers)
+
+    def forward(self, noise, physical_condition):
+        # 传统拼接
+        x = torch.cat([noise, physical_condition], dim=1)
+        return self.model(x) * self.output_scale
+
+
+class Discriminator(nn.Module):
+    """
+    传统条件判别器：直接评估特定物理条件下预测输出与真实分布的拟合真伪度
+    """
+    def __init__(self, physical_dim, hidden_dims=[256, 128]):
+        super(Discriminator, self).__init__()
+        
+        layers = []
+        input_dim = physical_dim + 1  # 拼接物理量与剩余速度 label
+        
+        for hidden_dim in hidden_dims:
+            layers.extend([
+                nn.Linear(input_dim, hidden_dim),
+                nn.LeakyReLU(0.2),
+                nn.Dropout(0.3)
+            ])
+            input_dim = hidden_dim
+            
+        layers.append(nn.Linear(input_dim, 1))
+        layers.append(nn.Sigmoid())
+        self.model = nn.Sequential(*layers)
+
+    def forward(self, physical_condition, label):
+        if label.dim() == 1:
+            label = label.unsqueeze(1)
+        x = torch.cat([physical_condition, label], dim=1)
+        return self.model(x)
+
+# =====================================================================
+# 5. 传统 CGAN 训练与数据生成
+# =====================================================================
+def train_traditional_cgan(feat_t, lab_t, meta_t, preprocessor):
+    device = torch.device(DEVICE)
+    dataset = PenetrationDataset(feat_t, lab_t, meta_t)
+    loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
+
+    G = Generator(LATENT_DIM, len(PHYSICAL_FEATURES)).to(device)
+    D = Discriminator(len(PHYSICAL_FEATURES)).to(device)
+
+    optimizer_G = optim.Adam(G.parameters(), lr=LEARNING_RATE_G, betas=(0.5, 0.999))
+    optimizer_D = optim.Adam(D.parameters(), lr=LEARNING_RATE_D, betas=(0.5, 0.999))
+    
+    criterion_gan = nn.BCELoss()
+
+    print("=" * 50 + "\n开始传统数据驱动型 CGAN 训练...\n" + "=" * 50)
+    for epoch in range(1, TOTAL_EPOCHS + 1):
+        d_losses, g_losses = [], []
+
+        for real_phys_cond, real_vr, _ in loader:
+            batch_sz = real_phys_cond.size(0)
+            real_phys_cond = real_phys_cond.to(device)
+            real_vr = real_vr.to(device)
+
+            real_label = torch.FloatTensor(batch_sz, 1).uniform_(0.9, 1.0).to(device)
+            fake_label = torch.FloatTensor(batch_sz, 1).uniform_(0.0, 0.1).to(device)
+
+            # ---------------------
+            # 1. 训练判别器 D
+            # ---------------------
+            optimizer_D.zero_grad()
+            
+            d_real_out = D(real_phys_cond, real_vr)
+            
+            noise = torch.randn(batch_sz, LATENT_DIM, device=device)
+            fake_vr = G(noise, real_phys_cond)
+            d_fake_out = D(real_phys_cond, fake_vr.detach())
+            
+            d_loss = criterion_gan(d_real_out, real_label) + criterion_gan(d_fake_out, fake_label)
+            d_loss.backward()
+            optimizer_D.step()
+
+            # ---------------------
+            # 2. 训练生成器 G (去除了物理和元特征约束)
+            # ---------------------
+            optimizer_G.zero_grad()
+            
+            d_fake_out_for_g = D(real_phys_cond, fake_vr)
+            g_adv_loss = criterion_gan(d_fake_out_for_g, real_label)
+            
+            g_loss = g_adv_loss
+            g_loss.backward()
+            optimizer_G.step()
+
+            d_losses.append(d_loss.item())
+            g_losses.append(g_loss.item())
+
+        if epoch % 20 == 0 or epoch == 1:
+            print(f"Epoch [{epoch}/{TOTAL_EPOCHS}] | D Loss: {np.mean(d_losses):.4f} | "
+                  f"G Loss: {np.mean(g_losses):.4f}")
+
+    os.makedirs(MODEL_OUTPUT_DIR, exist_ok=True)
+    torch.save(G.state_dict(), os.path.join(MODEL_OUTPUT_DIR, 'traditional_cgan_g.pth'))
+    return G
+
+
+def generate_data(G, num_samples, preprocessor, raw_df, target_material_idx=2):
+    print("=" * 50 + f"\n传统 CGAN 数据生成: 材料ID {target_material_idx} 的新数据样本...\n" + "=" * 50)
+    device = torch.device(DEVICE)
+    G.eval()
+
+    sampled_conditions = raw_df[PHYSICAL_FEATURES].sample(n=num_samples, replace=True, random_state=SEED).values
+    
+    target_meta_data = raw_df[raw_df['material_id'] == target_material_idx].iloc[0]
+    sampled_conditions[:, 3] = target_meta_data['rho_t']
+    sampled_conditions[:, 4] = target_meta_data['Y_t']
+
+    df_temp = pd.DataFrame(sampled_conditions, columns=PHYSICAL_FEATURES)
+    normalized_conditions = preprocessor.transform(df_temp).numpy()
+
+    generated_data = []
+    with torch.no_grad():
+        for i in range(0, num_samples, BATCH_SIZE):
+            batch_conditions = torch.FloatTensor(normalized_conditions[i:i + BATCH_SIZE]).to(device)
+            noise = torch.randn(batch_conditions.size(0), LATENT_DIM, device=device)
+            
+            fake_labels = G(noise, batch_conditions).cpu().numpy()
+            batch_data = np.hstack([sampled_conditions[i:i + batch_conditions.size(0)], fake_labels])
+            generated_data.append(batch_data)
+
+    generated_data = np.vstack(generated_data)
+    df_result = pd.DataFrame(generated_data, columns=PHYSICAL_FEATURES + ['Vr'])
+    df_result['material_id'] = target_material_idx
+
+    output_path = os.path.join(OUTPUT_DIR, f'traditional_cgan_gen_{target_material_idx}.csv')
+    df_result.to_csv(output_path, index=False, encoding='utf-8-sig')
+    print(f"生成的传统 CGAN 仿真数据已保存至: {output_path}")
+    return df_result
+
+# =====================================================================
+# 6. 验证与学术画图 (Validation & Plotting)
+# =====================================================================
+def plot_real_vs_predicted(real_values, predicted_values, material_ids, 
+                           title="Real vs. Predicted Residual Velocity ($V_r$)", 
+                           save_path="traditional_parity_plot_with_bounds.png"):
+    real_values = np.array(real_values).flatten()
+    predicted_values = np.array(predicted_values).flatten()
+    material_ids = np.array(material_ids).flatten()
+    
+    mat_meta = {
+        0: {'name': '22SiMn2TiB', 'color': '#D32F2F', 'marker': 'o'},  
+        1: {'name': 'Q345E',      'color': '#1976D2', 'marker': 's'},  
+        2: {'name': 'Q235A',      'color': '#388E3C', 'marker': '^'},  
+        3: {'name': '2A12',       'color': '#F57C00', 'marker': 'D'},  
+        4: {'name': '2pi_Armor',  'color': '#7B1FA2', 'marker': 'v'}   
+    }
+    
+    plt.rcParams['font.family'] = 'serif'
+    plt.rcParams['xtick.direction'] = 'in'
+    plt.rcParams['ytick.direction'] = 'in'
+    
+    fig, ax = plt.subplots(figsize=(6, 5.5), dpi=300)
+    
+    unique_ids = np.unique(material_ids)
+    for mat_id in unique_ids:
+        mask = (material_ids == mat_id)
+        meta = mat_meta.get(int(mat_id), {'name': f'Unknown_{mat_id}', 'color': 'gray', 'marker': 'x'})
+        ax.scatter(
+            real_values[mask], 
+            predicted_values[mask], 
+            alpha=0.7, 
+            color=meta['color'], 
+            marker=meta['marker'], 
+            edgecolors='#333333', 
+            linewidths=0.6,
+            s=35, 
+            label=meta['name'],
+            zorder=3
+        )
+    
+    min_val = min(real_values.min(), predicted_values.min(), 10.0)
+    max_val = max(real_values.max(), predicted_values.max())
+    lims = [0, max_val * 1.05]
+    
+    ax.plot(lims, lims, color='#333333', linestyle='-', linewidth=1.2, label='Perfect Fit ($y=x$)', zorder=1)
+    ax.plot(lims, [l * 1.10 for l in lims], color='#78909C', linestyle='--', linewidth=1.0, label='$\pm$10% Error Bound', zorder=2)
+    ax.plot(lims, [l * 0.90 for l in lims], color='#78909C', linestyle='--', linewidth=1.0, zorder=2)
+    
+    ax.set_xlim(lims)
+    ax.set_ylim(lims)
+    ax.set_xlabel('Analytical Physical Solution $V_r$ (m/s)', fontsize=11, fontweight='bold')
+    ax.set_ylabel('Generated CGAN Output $V_r$ (m/s)', fontsize=11, fontweight='bold')
+    ax.set_title(title, fontsize=12, pad=12)
+    ax.grid(True, linestyle=':', alpha=0.5)
+    ax.legend(fontsize=9, loc='upper left', frameon=True, facecolor='white', edgecolor='#e0e0e0')
+    
+    plt.tight_layout()
+    plt.savefig(save_path, bbox_inches='tight')
+    print(f"等值散点对比图已成功保存至: {save_path}")
+    try:
+        plt.show()
+    except Exception:
+        pass
+
+def plot_error_distribution_with_cdf(real_values, predicted_values, save_path="traditional_error_distribution_cdf.png"):
+    real_vals = np.array(real_values).flatten()
+    pred_vals = np.array(predicted_values).flatten()
+    
+    eps = 1e-5
+    relative_errors = []
+    for r, p in zip(real_vals, pred_vals):
+        if np.abs(r) < 1.0:
+            err = (p - r) / (r + eps)
+        else:
+            err = (p - r) / r
+        relative_errors.append(err * 100.0)
+        
+    relative_errors = np.array(relative_errors)
+    relative_errors = np.clip(relative_errors, -25.0, 25.0)
+
+    fig, ax1 = plt.subplots(figsize=(6.5, 5), dpi=300)
+    
+    n, bins, patches = ax1.hist(relative_errors, bins=40, density=True, alpha=0.5, 
+                                color='#0288D1', edgecolor='white', linewidth=0.5, label='Error Histogram')
+    
+    from scipy.stats import gaussian_kde
+    try:
+        decay = gaussian_kde(relative_errors)
+        x_eval = np.linspace(-25, 25, 200)
+        ax1.plot(x_eval, decay(x_eval), color='#01579B', linewidth=1.8, label='Fitted PDF')
+    except Exception:
+        pass
+        
+    ax1.set_xlabel('Relative Error (%)', fontsize=11, fontweight='bold')
+    ax1.set_ylabel('Probability Density', fontsize=11, color='#01579B', fontweight='bold')
+    ax1.tick_params(axis='y', labelcolor='#01579B')
+    ax1.set_xlim([-25, 25])
+    ax1.grid(True, linestyle=':', alpha=0.5)
+
+    ax2 = ax1.twinx()
+    sorted_errs = np.sort(relative_errors)
+    cdf = np.arange(1, len(sorted_errs) + 1) / len(sorted_errs)
+    ax2.plot(sorted_errs, cdf, color='#E64A19', linestyle='-.', linewidth=1.8, label='Cumulative Distribution (CDF)')
+    ax2.set_ylabel('Cumulative Probability', fontsize=11, color='#E64A19', fontweight='bold')
+    ax2.tick_params(axis='y', labelcolor='#E64A19')
+    ax2.set_ylim([0, 1.05])
+
+    lines1, labels1 = ax1.get_legend_handles_labels()
+    lines2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(lines1 + lines2, labels1 + labels2, loc='upper left', fontsize=9, frameon=True)
+    
+    plt.title("Error Distribution and Cumulative Probability Profile", fontsize=12, pad=12)
+    plt.tight_layout()
+    plt.savefig(save_path, bbox_inches='tight')
+    print(f"双轴误差分布与累计概率图已保存至: {save_path}")
+    try:
+        plt.show()
+    except Exception:
+        pass
+
+
+def plot_ballistic_curve_comparison(G, preprocessor, target_material_idxs=[0, 1, 2, 3, 4], save_path="traditional_ballistic_limit_curve_multi.png"):
+    device = torch.device(DEVICE)
+    G.eval()
+    
+    materials_db = {
+        0: ('22SiMn2TiB', 7780.0, 1540.9e6, '#D32F2F', 'o'),  
+        1: ('Q345E',      7850.0, 518.0e6,  '#1976D2', 's'),  
+        2: ('Q235A',      7850.0, 451.7e6,  '#388E3C', '^'),  
+        3: ('2A12',       2785.0, 465.0e6,  '#F57C00', 'D'),  
+        4: ('2pi_Armor',  7850.0, 1650.0e6, '#7B1FA2', 'v')   
+    }
+    
+    vi_range = np.linspace(200.0, 1800.0, 200)
+    
+    plt.rcParams['font.family'] = 'serif'
+    plt.rcParams['xtick.direction'] = 'in'
+    plt.rcParams['ytick.direction'] = 'in'
+    
+    fig, ax = plt.subplots(figsize=(7, 5.5), dpi=300)
+    
+    for idx in target_material_idxs:
+        if idx not in materials_db:
+            continue
+        mat_name, rt, st, color, marker = materials_db[idx]
+        
+        theoretical_vrs = []
+        for vi in vi_range:
+            _, vr = calculate_xie_zhangjian_universal(0.008, 0.008, 0.0, vi, mat_name, rt, st)
+            theoretical_vrs.append(vr)
+            
+        conditions_matrix = np.zeros((200, len(PHYSICAL_FEATURES)))
+        conditions_matrix[:, 0] = 0.008  
+        conditions_matrix[:, 1] = 0.008  
+        conditions_matrix[:, 2] = vi_range 
+        conditions_matrix[:, 3] = rt     
+        conditions_matrix[:, 4] = st     
+        conditions_matrix[:, 5] = 17700.0
+        conditions_matrix[:, 6] = 955e6  
+        conditions_matrix[:, 7] = 0.0    
+        
+        df_temp = pd.DataFrame(conditions_matrix, columns=PHYSICAL_FEATURES)
+        normalized_conditions = preprocessor.transform(df_temp)
+            
+        with torch.no_grad():
+            batch_conditions = normalized_conditions.to(device)
+            noise = torch.randn(batch_conditions.size(0), LATENT_DIM, device=device)
+            predicted_vrs = G(noise, batch_conditions).cpu().numpy().flatten()
+            
+        ax.plot(vi_range, theoretical_vrs, color=color, linestyle='-', linewidth=1.5, 
+                label=f'{mat_name} (Analytical)', zorder=2)
+        ax.scatter(vi_range, predicted_vrs, color=color, marker=marker, alpha=0.5, s=12, 
+                   edgecolors='none', label=f'{mat_name} (CGAN)', zorder=1)
+        
+    ax.set_xlabel('Incident Velocity $V_i$ (m/s)', fontsize=11, fontweight='bold')
+    ax.set_ylabel('Residual Velocity $V_r$ (m/s)', fontsize=11, fontweight='bold')
+    ax.set_title("Traditional CGAN Ballistic Curves Comparison", fontsize=12, pad=12)
+    ax.grid(True, linestyle=':', alpha=0.5)
+    
+    ax.legend(fontsize=8, loc='upper left', frameon=True, facecolor='white', edgecolor='#e0e0e0', ncol=2)
+    plt.tight_layout()
+    
+    plt.savefig(save_path, bbox_inches='tight')
+    print(f"多材料弹道极限对比图已成功保存至: {save_path}")
+    try:
+        plt.show()
+    except Exception:
+        pass
+
+
+def evaluate_and_plot(G, test_loader, preprocessor, device):
+    G.eval()
+    all_reals, all_preds, all_m_idxs = [], [], []
+    check_done = False
+
+    with torch.no_grad():
+        for real_phys_cond, real_vr, m_idx in test_loader:
+            batch_sz = real_phys_cond.size(0)
+            real_phys_cond = real_phys_cond.to(device)
+
+            if not check_done:
+                cond_np = real_phys_cond.cpu().numpy()
+                real_features = np.zeros_like(cond_np)
+                for i, fname in enumerate(PHYSICAL_FEATURES):
+                    min_val = preprocessor.min_values[fname]
+                    max_val = preprocessor.max_values[fname]
+                    real_features[:, i] = cond_np[:, i] * (max_val - min_val) + min_val
+
+                labels_np = real_vr.cpu().numpy().flatten()
+                m_ids_np = m_idx.numpy().flatten()
+                
+                print("\n" + "="*30 + " 传统物性验证 " + "="*30)
+                for idx in range(min(5, batch_sz)):
+                    mat_id = int(m_ids_np[idx])
+                    label_vr_val = labels_np[idx]
+                    theory_vr_val = call_specific_physics_model(mat_id, *real_features[idx])
+                    print(f"样本 {idx+1} | 材料ID: {mat_id} | 理论物理解 Vr: {theory_vr_val:8.2f} m/s | 数据集标签 Vr: {label_vr_val:8.2f} m/s")
+                print("="*78 + "\n")
+                check_done = True
+
+            noise = torch.randn(batch_sz, LATENT_DIM, device=device)
+            pred_vr = G(noise, real_phys_cond)
+            
+            all_reals.extend(real_vr.cpu().numpy().flatten())
+            all_preds.extend(pred_vr.cpu().numpy().flatten())
+            all_m_idxs.extend(m_idx.cpu().numpy().flatten())
+            
+            if len(all_reals) >= 1000:
+                break
+                
+    plot_real_vs_predicted(all_reals, all_preds, all_m_idxs, title="Traditional CGAN: Real vs Generated $V_r$")
+    plot_error_distribution_with_cdf(all_reals, all_preds)
+    plot_ballistic_curve_comparison(G, preprocessor, target_material_idxs=[0, 2, 3])
+
+# =====================================================================
+# 7. 主程序运行入口 (Main Pipeline)
+# =====================================================================
+if __name__ == "__main__":
+    # Step 1: 物理计算公式测试
+    test_vr = call_specific_physics_model(2, 0.008, 0.0082, 680.0, 7850.0, 1516.5 * 1e6, 17700.0, 1100.0 * 1e6, 20.0)
+    print(f"基础公式测试：理论计算残余速度 (Q235A): {test_vr:.2f} m/s")
+
+    # Step 2: 采样数据生成与加载
+    raw_df = generate_dataset_file(1000)
+    dataset_file = os.path.join(OUTPUT_DIR, 'ballistic_dataset.csv')
+    feat_tensor, label_tensor, meta_tensor, preprocessor = load_and_normalize(dataset_file)
+
+    # Step 3: 传统 CGAN 协同训练
+    G = train_traditional_cgan(feat_tensor, label_tensor, meta_tensor, preprocessor)
+
+    # Step 4: 评估与散点图验证
+    test_dataset = PenetrationDataset(feat_tensor, label_tensor, meta_tensor)
+    test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=True)
+    evaluate_and_plot(G, test_loader, preprocessor, DEVICE)
+
+    # Step 5: 应用生成器生成指定材料特性的数据
+    generate_data(G, 500, preprocessor, raw_df, target_material_idx=2)
+    print("\n[Traditional CGAN] 所有传统模型训练及数据生成任务已顺利完成。")
