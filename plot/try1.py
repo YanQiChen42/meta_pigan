@@ -498,7 +498,7 @@ def main():
     ax.set_ylim([0, 105])
     ax.grid(True, linestyle=':', alpha=0.5)
     
-    # Save PDF format vector figure (English filename)
+    # Save PDF format vector figure (English filename)gangqianggang
     pdf_path = os.path.join(OUTPUT_DIR, 'high_strength_steel_limit_velocity_error_cdf.pdf')
     plt.tight_layout()
     plt.savefig(pdf_path, format='pdf', dpi=300, bbox_inches='tight')

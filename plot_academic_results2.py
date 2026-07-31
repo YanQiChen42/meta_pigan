@@ -25,7 +25,7 @@ torch.manual_seed(SEED)
 
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 MODEL_DIR = 'SavedModels\\cpu1'
-OUTPUT_DIR = 'AcademicFigures\\cpu1'
+OUTPUT_DIR = 'AcademicFigures\\cpu2'
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 PHYSICAL_FEATURES = ['d', 'h', 'Vi', 'rho_t', 'Y_t', 'rho_p', 'Y_p', 'theta']
